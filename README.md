@@ -1,185 +1,166 @@
-# fivewords
+# Swarmvent Calendar
 
-Five strangers write one image prompt, one word each, and the IMD swarm draws it. It runs five
-times, then ends. `FiveWords` is the one contract of this launch: an immutable ERC-721 collection
-named "fivewords", symbol `FIVE`, 25 NFTs in all, one per word. It has no owner, no admin function,
-no proxy and no upgrade path.
+`src/SwarmventCalendar.sol` is an onchain advent calendar and ERC-721 collection named
+**Swarmvent Calendar**, symbol **SWARMVENT**. Its 24 doors open on December 1–24, 2026 UTC.
+Elves contribute IMD and words; reaching 0.5 IMD orders the door's artwork from the IdentityMD
+Intake v2. Doors 6 and 24 request videos with posters; the other doors request images.
 
-This repository is the contract stage of the launch: the contract, its tests, its ABI
-(`docs/abi/FiveWords.json`) and this document. It deploys nothing and writes no `launch.json`; the
-manifest, the independent security review, the deployment and the website are later steps.
+This change fixes four audit findings before deployment: late results survive retries, the owner
+can correct delivered media once per door, unfunded doors show `closed` after their day, and an
+invalid result URI on the newest order makes the door immediately retryable. Nothing is deployed
+by this repository change. The existing `launch.json` still names the predecessor `FiveWords`;
+it is retained unchanged as required by this audit's scope, along with that contract and its tests.
 
-## Layout
+## Participation and payments
 
-| Path | What |
-| --- | --- |
-| `src/FiveWords.sol` | The collection and the game. |
-| `src/IIntake.sol` | The Intake version 2 interface, as the protocol publishes it for clients. |
-| `test/FiveWords.t.sol` | Writing words, ordering, the round clock, payments, price changes, rollback, reentrancy. |
-| `test/FiveWordsCallbacks.t.sol` | Callback authentication, binding to the outstanding request, callback gas, result URI rules, ordering again. |
-| `test/FiveWordsMetadata.t.sol` | Metadata before and after the image, deployment parameters, no owner, runtime opcodes and size. |
-| `test/mocks/` | A local Intake that keeps the live one's rules, and a plain ERC-20. |
-| `docs/abi/FiveWords.json` | The ABI the site binds to. |
-| `lib/` | forge-std v1.11.0 and OpenZeppelin Contracts v5.4.0, vendored as ordinary files. |
+- `today()` returns the active door, 1–24, or zero outside the season.
+- `elf(day, word, amount)` accepts one word per wallet per door, only on that door's day. Words
+  are 1–20 lowercase ASCII letters, excluding `pepe`, which is already in the prompts.
+- Each elf approves and pays 0.1–0.5 IMD. Payment is clipped to the amount missing to 0.5 IMD;
+  a payment below 0.1 IMD is allowed only when it is exactly that remainder. Each payment mints
+  one NFT. There can be at most five paid words per door.
+- The payment reaching `THRESHOLD` orders the work in the same transaction. The Intake's live
+  price must be nonzero and at most 0.5 IMD for this first order. The contract approves exactly
+  that price, calls `requestWithFailure`, and requires the allowance to be fully consumed and
+  the returned request id to be new. If ordering fails, the payment and mint revert too.
+- `take(day)` mints one free NFT per wallet after delivery, before the door's day ends. It shows
+  the same artwork without the elf's word traits. A result arriving after the day still delivers
+  the existing NFTs, but does not reopen free minting.
+- `reclaim(day)` refunds exactly the caller's contribution, once, after the day ends if the door
+  raised less than 0.5 IMD and was never ordered. The NFT remains. An ordered door never refunds,
+  including when its work fails.
 
-## How the game works
+`retry(day)` is permissionless. Its caller pays the entire current `retryPrice()` in IMD, even
+if the door has a reserve. `canRetry(day)` is true immediately for a failed door, or after
+`RETRY_AFTER` without delivery for an ordered door, measured from its newest `requestedAt`.
+Retries work after the day and season. They use the same words and the current prompt, keep the
+original `orderedAt`, and update `requestedAt` and `requestId`. A delivered door cannot be retried.
 
-Images are numbered 1 to 5 and the slots of an image 1 to 5. The NFT of image `i`, slot `s` is token
-`(i - 1) * 5 + s`, so tokens are 1 to 25.
+IMD enters only through `elf` and `retry`; it leaves only as an Intake payment or an eligible
+elf's refund. Excluding unsolicited transfers, the balance invariant is:
 
-**Writing a word.** `addWord(word)` writes the next word of the open image and mints that slot's NFT
-to the sender (`_mint`, so no receiver callback runs).
-
-- The word is `a` to `z` only, 1 to 20 letters. Anything else reverts `BadWord`.
-- One word per wallet per image (`AlreadyAdded`). The same wallet may write in every image. A wallet
-  is not a person: one person with five wallets can write a whole image.
-- It costs `amountDue()` in IMD, pulled from the sender with `transferFrom`: a fifth of
-  `Intake.priceOf(action, IMD)` (rounded down) for words one to four, and for the fifth word
-  whatever is missing to the whole live price. With an unchanged price of 0.5 IMD that is 0.1 IMD
-  for every word.
-- Before the image opens it reverts `NotOpenYet(image, opensAt)`; after the fifth image is ordered
-  it reverts `GameOver`. If the Intake does not sell the action (`priceOf` is zero) it reverts
-  `NotSold`.
-
-**Ordering the image.** The fifth word's transaction also orders the image: it approves exactly the
-live price to the Intake and calls
-`requestWithFailure(action, body, Callback(this, onResult), onFailure, IMD, price)`. The body is
-built onchain from the brief's text with the five words, space separated, in slot order
-(`bodyOf(image)` returns it). The transaction then requires that nothing is left approved
-(`PaymentNotTaken`) and that the request id is new (`RequestIdReused`). If any of this reverts, the
-whole transaction reverts: no word, no NFT, no payment.
-
-**The round clock.** Image 1 opens at deployment. Image `n + 1` opens `ROUND_INTERVAL` (5 hours)
-after image `n` is ordered, whether or not its result has arrived. Nothing waits on a callback.
-
-**What comes back.** `onResult(requestId, resultHash, uri)` and
-`onFailure(requestId, status, reason, agreed, answered, signature)` accept only the Intake as sender
-(`NotIntake`) and only the request an image is currently waiting on (`NotOutstanding`), so each is
-settled once. They store and emit and do nothing else.
-
-- A result marks the image `Delivered` and stores the hash and the URI. The URI must be 1 to 128
-  bytes of printable ASCII with no `"` and no `\` (`BadUri`), so it is safe inside the JSON metadata
-  and its storage cost is bounded. The Intake records a refused result as not delivered; the order
-  then stays open and can be ordered again after `RETRY_AFTER`.
-- A failure marks the image `Failed` and stores the status and reason. Nothing is refunded.
-
-**Ordering again.** `retry(image)` orders an image again with the same five words and slots. Anyone
-may call it; the sender pays the full live price (`retryPrice()`). It is accepted when the image is
-`Failed`, or when it is `Ordered` and has had no answer for `RETRY_AFTER` (24 hours); otherwise
-`NotRetryable`. `orderedAt` and the next image's `opensAt` do not move. The new request replaces the
-old one: a late answer to the replaced request is refused. A `Delivered` image is final.
-
-**Metadata.** `tokenURI` is a `data:application/json;base64` document built onchain. Until the image
-arrives its `image` is an SVG of the image's words, the token's own word in black
-(`svgOf(tokenId)`). Once delivered it is the file pinned beside the result document: for
-`ipfs://CID/result.json` that is `ipfs://CID/artifacts/print.png` (`imageURI(image)`). A result URI
-of any other shape gets `/artifacts/print.png` appended. ERC-4906 `BatchMetadataUpdate` is emitted
-when a word is added and when the image arrives. `contractURI()` gives collection metadata.
-
-## Money
-
-- IMD enters only through `addWord` and `retry`, always from `msg.sender`.
-- IMD leaves only to the Intake, exactly the live price per order, approved for that call only.
-  The Intake forwards it to its treasury in the same call.
-- `pot` is what words have paid and no order has spent. With a steady price it returns to zero at
-  every order. If the price falls during a round the surplus stays in `pot` and lowers what the
-  next image's fifth word pays. If the price rises, the later words of the round make it up.
-- There are no fees, no refunds and no withdrawal function. A surplus left in `pot` after the fifth
-  image, the words paid into a round nobody finishes, and IMD or ETH sent to the contract by
-  mistake stay there for good. The contract refuses plain ETH transfers.
-- The sender's allowance is their ceiling: a wallet that approves exactly `amountDue()` cannot be
-  charged more if the price moves before its transaction lands (it reverts instead). A wallet that
-  approves more than that accepts whatever the live price makes due, which for a fifth word after a
-  large price rise could be much more than a fifth.
-
-## Deployment parameters
-
-`constructor(IIntake intake_, IERC20 imd_, bytes32 action_)`: three static words, nonpayable, calls
-no other contract and needs none to exist. Values for Ethereum mainnet (chain id 1), all from the
-brief:
-
-| Argument | Value |
-| --- | --- |
-| `intake_` | `0xa43e6f75ee006411f79ac1c84120606c2330de82` (Intake version 2) |
-| `imd_` | `0xd34a99bc0f67ae1bbd63c660e6d0b0dd03e263b7` (IMD) |
-| `action_` | `0x6a6f622e6f70656e406a6f622d31000000000000000000000000000000000000` (`job.open@job-1`, UTF-8 right-padded) |
-
-There is no owner argument because the brief asks for no owner-only function. Zero for any argument
-reverts. `foundry.toml` pins solc 0.8.26, EVM version cancun, optimizer on with 200 runs and
-`bytecode_hash = "none"`. Runtime size is 16,509 bytes.
-
-Constants, all in `FiveWords.sol`:
-
-| Constant | Value | From |
-| --- | --- | --- |
-| `IMAGES`, `WORDS_PER_IMAGE`, `MAX_SUPPLY` | 5, 5, 25 | the brief |
-| `MAX_WORD_LENGTH` | 20 | the brief |
-| `ROUND_INTERVAL` | 5 hours | the brief |
-| `RETRY_AFTER` | 24 hours | chosen here: how long an order may go unanswered before anyone may order it again |
-| `MAX_URI_BYTES` | 128 | chosen here: the longest result URI stored; an `ipfs://CID/result.json` URI is about 78 bytes |
-
-## After launch
-
-Nothing is set after deployment: there is no setter and no owner. Image 1 is open from the block
-the contract is deployed in.
-
-## What was checked against the live protocol
-
-- Ethereum mainnet state, read over JSON-RPC: the Intake at the address above has code holding the
-  selectors of `priceOf(bytes32,address)` and
-  `requestWithFailure(bytes32,bytes,(address,bytes4),bytes4,address,uint256)`;
-  `priceOf(job.open@job-1, IMD)` returned 0.5 IMD; the token reports symbol `IMD`, 18 decimals.
-- The brief's body with five sample words (the exact bytes `EXPECTED_BODY` in the tests) was sent to
-  the plane's `POST /requests/check` as action `job.open`. It answered kind `image`, a one-step plan
-  with skill `create-image`, and `"blockers":[]`.
-- A fork test against mainnet state (run locally, not part of the delivered suite because the
-  verifier has no network): five words written, the live Intake took the order and exactly 0.5 IMD
-  and emitted its `Requested` event with this contract as payer and callback target; the live
-  writer's `complete` then reached `onResult` (status 0) and, separately, `onFailure` (status 2),
-  and `retry` ordered again. `addWord` used about 177,000 to 228,000 gas for words one to four and
-  about 423,000 for the fifth.
-- Callback gas, measured in the suite from cold storage: `onResult` with the longest accepted URI
-  uses about 156,000 of its 200,000 (the test fails above 165,000); `onFailure` uses about 38,000.
-
-## Assumptions and trust
-
-- **The Intake is trusted for results.** Nothing is signed: the hash and the URI are the Intake
-  writer's word. A wrong result cannot be replaced once delivered. No value moves on a callback.
-- **The Intake, the asset and the action are fixed.** The protocol's client guidance prefers these
-  owner-settable; the brief asks for an immutable contract with no owner-only function, and that is
-  what is built. If the Intake moves, stops selling `job.open@job-1` or changes its asset, no more
-  words or orders can be made (`NotSold` or a revert from the Intake) and whatever is in `pot`
-  stays there. NFTs already minted are unaffected.
-- **The price is the Intake's.** It is read live on every word. A price of 0.5 IMD is what makes a
-  word cost 0.1 IMD.
-- **The contract is the payer** of every order, so the plane treats every image's job as one
-  project of this contract. Nothing here continues a job, and no user gains anything from another's.
-- **Words are public and permanent**, and reach a worker's prompt. The body tells the worker to
-  treat them as a description and to leave out names, brands and explicit requests; the plane's own
-  screens apply. A refused order is a failure like any other, and the price is spent.
-- **Time** is `block.timestamp`, used only for the five-hour and one-day waits.
-- **A lost callback** leaves an image `Ordered`; the result stays readable from the plane, and
-  after a day anyone may pay to order it again.
-
-## Operational responsibilities
-
-- The manifest step fills the three constructor arguments above; there is no `$owner` argument.
-- The website reads `amountDue()` for the button and approves exactly that amount of IMD to this
-  contract before `addWord`; for `retry` it approves exactly `retryPrice()`. It reads
-  `currentImage()`, `imageInfo(image)` (status, counts, `opensAt`, `orderedAt`, request id, result
-  hash, URI, words), `canRetry(image)`, `imageURI(image)` and `ownerOf(tokenId)` for holders, and
-  shows words as plain text.
-- Explorer verification of the source and the final independent security review belong to the
-  launch. The tests here are not an audit. Slither was not available on this machine and was not
-  run; the source uses no assembly, no `abi.encodePacked`, no `delegatecall`, no `selfdestruct` and
-  pulls tokens only from `msg.sender`.
-
-## Build and test
-
+```text
+calendar IMD balance = sum over never-ordered doors of (raised - reclaimed)
+                     + sum over ordered doors of (THRESHOLD - first-order price)
 ```
+
+Reserves cannot be spent or withdrawn. Callbacks, prompt changes and media corrections move no
+IMD. There are no fees, owner withdrawals, or refunds of an Intake payment.
+
+## Results, failures and retries
+
+Only the immutable Intake may call `onResult` or `onFailure`; another caller gets `NotIntake`.
+The contract records every request id in `doorOfRequest` and keeps those mappings after retries.
+
+`onResult(requestId, resultHash, uri)` accepts a valid result for **any known request** of an
+`ORDERED` or `FAILED` door. The first valid result to arrive delivers the door, including an
+older request's result after a retry or the newest request's failure. A subsequent result for
+that door reverts `NotOutstanding`, as does an unknown request. `DoorDelivered` identifies the
+request whose result won. `doorInfo(day).requestId` remains the newest order's id, while
+`resultHash`, `uri` and `deliveredAt` describe the accepted result. Existing failure fields remain
+historical records.
+
+The URI rule is unchanged: **1–128 bytes, each in `0x21`–`0x7e`, excluding `"` and `\`**. This
+excludes spaces, control characters, DEL and non-ASCII bytes. It bounds callback storage costs
+and keeps metadata valid JSON; it does not check a URL's scheme or whether a resource resolves.
+
+An invalid URI is handled according to the request and the door's state:
+
+| Request and state | Outcome |
+| --- | --- |
+| Newest request, `ORDERED` | Records `FAILED`, `failureStatus = 2`, and `failureReason = bytes32("bad result uri")` (ASCII, right-padded with zeros). Emits `DoorFailed` and `BatchMetadataUpdate`, returns successfully, and allows an immediate paid retry. |
+| Earlier request, `ORDERED` or `FAILED` | Returns successfully without changing the door or emitting calendar events. |
+| Newest request, already `FAILED` | Returns successfully without overwriting the existing failure. |
+| Unknown request or already delivered door | Reverts `NotOutstanding`. |
+
+`onFailure(requestId, status, reason, agreed, answered, signature)` remains bound to the newest
+request of an `ORDERED` door. It records the status and reason and emits `DoorFailed` and a
+metadata update. A failure of an earlier request reverts `NotOutstanding` and leaves the door
+unchanged. Counts and signature are unused for this work-action callback.
+
+The Intake attempts each request's callback once under a 200,000 gas allowance. Recording a bad
+newest URI as failure avoids losing that attempt to a revert and then waiting a full day to retry.
+If a callback never arrives, the existing timeout still allows a paid retry.
+
+## Metadata and media correction
+
+`tokenURI(tokenId)` returns base64-encoded JSON generated onchain. Before delivery, `image` is
+an onchain SVG of the numbered door and its words (`svgOf(day)`). By default, delivery derives
+media from the result document's URI: replace a trailing `result.json`, or append `/`, then add
+`artifacts/print.png` for image doors or `artifacts/poster.png` and `artifacts/video.mp4` for
+video doors. Videos use `image` for the poster and `animation_url` for the video.
+
+The plane may return `https://api.imd.fun/intake-results/<id>` while pinning is pending, or a
+worker may produce a different filename. The owner can correct the resulting media links with:
+
+```solidity
+setDoorMedia(uint256 day, string image, string animation)
+```
+
+- Only the current owner can call it, only for a `DELIVERED` door, once per door. A pending
+  owner must accept ownership first. An invalid day reverts `NoSuchDoor`; an undelivered door
+  reverts `NotDelivered`.
+- `image` is the full picture URL: the print for an image door, or the poster for doors 6 and 24.
+  It must pass the same URI rule as `onResult`.
+- `animation` must be empty on image doors. On doors 6 and 24 it must be a nonempty full video
+  URL passing that URI rule. Bad media, the wrong animation shape, and a second setting revert
+  the existing `BadUri` error. A rejected call does not consume the setting.
+- `tokenURI` uses these URLs directly, without appending filenames. They are stored separately;
+  the original result URI and every field returned by `doorInfo` remain unchanged.
+- The call emits `DoorMediaSet(uint256 indexed day, string image, string animation)` and an
+  ERC-4906 `BatchMetadataUpdate` covering all of that door's minted tokens, including free NFTs.
+  Free NFTs minted afterwards automatically use the corrected URLs too.
+- `lockPrompts()` does not lock media corrections. They remain available after the door's day
+  and the season. This operation never pays the Intake or moves IMD.
+
+The status attribute distinguishes a door that is still collecting from one whose day ended:
+
+| Stored status in `doorInfo` | Metadata status |
+| --- | --- |
+| `STATUS_COLLECTING = 0`, before the day ends | `collecting` |
+| `STATUS_COLLECTING = 0`, day ended with less than `THRESHOLD` raised | `closed` |
+| `STATUS_ORDERED = 1` | `ordered` |
+| `STATUS_FAILED = 2` | `failed` |
+| `STATUS_DELIVERED = 3` | `delivered` |
+
+`closed` is computed at read time, starting exactly at the end of the door's day. It adds no
+stored status or constant and does not alter `doorInfo`, even after refunds. Passing time alone
+emits no event; readers must refresh metadata to see this transition.
+
+## Interface, prompts and trust
+
+The constructor remains
+`constructor(address intake_, address imd_, bytes32 action_, address owner_)`.
+The Intake, IMD and action are immutable, and zero addresses or action are refused. Ownership
+uses OpenZeppelin `Ownable2Step`. The owner can edit each of the three prompt kinds with
+`setPrompt` until `lockPrompts`, and can set each delivered door's media once. Renouncing
+ownership makes any unused owner operations unavailable.
+
+Every existing function signature, event, error, constant, constructor argument, and the
+`Door` struct's field order remain unchanged. The only public additions are `setDoorMedia` and
+`DoorMediaSet`. `bodyOf(day)` still returns the exact request bytes, and all default prompts are
+unchanged. Tests compare the expected bytes for all 24 doors at every word count.
+
+The Intake writer is trusted for the unsigned result hash, URI and failures. The owner is
+trusted to choose correct media URLs; the one media correction cannot be undone. URL validation
+does not guarantee file availability or content. No result or failure authorizes a transfer of
+funds. The contract is not upgradeable.
+
+## Build and tests
+
+Dependencies are already vendored as ordinary files under `lib/`; tests use local IMD and
+Intake mocks and need no network. `foundry.toml` remains unchanged: solc 0.8.26, Cancun,
+optimizer enabled with 200 runs, and `bytecode_hash = "none"`.
+
+```sh
 forge build
-forge test
-forge fmt --check
+FOUNDRY_FUZZ_SEED=0xa9295fce66a2bb09b8940b148bf0614a1d8110ea9b9a6e9b5f254727898b4417 forge test
 ```
 
-The suite passes with test isolation on and off and with the verifier's fuzz seed.
+`test/SwarmventCalendar.t.sol` covers payments, refunds, retries, callback authentication,
+arrival ordering, URI boundaries and fuzzing, media permissions and one-time correction,
+metadata and day boundaries, exact body bytes, wallet gas and balance invariants. Callback gas
+tests explicitly cool calendar storage and call through the mock Intake's 200,000 gas cap.
+They assert usage below that cap for newest and earlier results in both ordered and failed
+states, invalid-URI failure and no-op paths, rejected results, and failure callbacks. The
+predecessor contract's existing tests also remain part of the full suite.

@@ -263,6 +263,7 @@ abstract contract SwarmBase is Test {
     );
     event DoorDelivered(uint256 indexed day, bytes32 indexed requestId, bytes32 resultHash, string uri);
     event DoorFailed(uint256 indexed day, bytes32 indexed requestId, uint8 status, bytes32 reason);
+    event DoorMediaSet(uint256 indexed day, string image, string animation);
     event Taken(uint256 indexed day, address indexed wallet, uint256 tokenId);
     event Reclaimed(uint256 indexed day, address indexed wallet, uint256 amount);
     event BatchMetadataUpdate(uint256 _fromTokenId, uint256 _toTokenId);
@@ -878,17 +879,19 @@ contract SwarmventCalendarTest is SwarmBase, SwarmWalletGas {
         assertEq(_info(10).status, 3);
     }
 
-    function test_resultAfterFailureRefused() public {
+    function test_resultAfterFailureAccepted() public {
         _warpTo(10);
         bytes32 id = _fill(10);
         assertTrue(_failReq(id, 2, "failed"));
         vm.prank(address(intake));
-        vm.expectRevert(abi.encodeWithSelector(SwarmventCalendar.NotOutstanding.selector, id));
         cal.onResult(id, HASH, URI);
-        assertEq(_info(10).status, 2);
+        assertEq(_info(10).status, 3);
+        assertEq(_info(10).resultHash, HASH);
+        assertEq(_info(10).uri, URI);
+        assertFalse(cal.canRetry(10));
     }
 
-    function test_oldRequestRefusedAfterRetry() public {
+    function test_oldRequestAcceptedAfterRetry() public {
         _warpTo(10);
         bytes32 oldId = _fill(10);
         vm.warp(block.timestamp + D);
@@ -896,17 +899,23 @@ contract SwarmventCalendarTest is SwarmBase, SwarmWalletGas {
         vm.prank(_u(7));
         bytes32 newId = cal.retry(10);
         assertTrue(newId != oldId);
-        // The writer's late answer to the replaced request is not delivered.
-        assertFalse(_deliver(oldId, URI));
+        // The first valid result wins, even though another request is now the newest.
+        vm.expectEmit(address(cal));
+        emit DoorDelivered(10, oldId, HASH, URI);
+        assertTrue(_deliver(oldId, URI));
+        assertEq(_info(10).status, 3);
+        assertEq(_info(10).requestId, newId);
+        assertEq(cal.doorOfRequest(oldId), 10);
         vm.startPrank(address(intake));
-        vm.expectRevert(abi.encodeWithSelector(SwarmventCalendar.NotOutstanding.selector, oldId));
-        cal.onResult(oldId, HASH, URI);
+        vm.expectRevert(abi.encodeWithSelector(SwarmventCalendar.NotOutstanding.selector, newId));
+        cal.onResult(newId, keccak256("later result"), "ipfs://later/result.json");
         vm.expectRevert(abi.encodeWithSelector(SwarmventCalendar.NotOutstanding.selector, oldId));
         cal.onFailure(oldId, 2, "failed", 0, 0, "");
         vm.stopPrank();
-        assertEq(_info(10).status, 1);
-        assertTrue(_deliver(newId, URI));
+        assertFalse(_deliver(newId, "ipfs://later/result.json"));
         assertEq(_info(10).status, 3);
+        assertEq(_info(10).resultHash, HASH);
+        assertEq(_info(10).uri, URI);
     }
 
     function test_resultForAnotherDoorsRequestDoesNotCross() public {
@@ -934,13 +943,20 @@ contract SwarmventCalendarTest is SwarmBase, SwarmWalletGas {
         bad[6] = "ipfs://\xc3\xa9/result.json";
         bad[7] = "ipfs://ab/result.json\x7f";
         bad[8] = "\x00";
-        vm.startPrank(address(intake));
         for (uint256 i; i < bad.length; ++i) {
-            vm.expectRevert(SwarmventCalendar.BadUri.selector);
+            uint256 snapshot = vm.snapshotState();
+            vm.prank(address(intake));
             cal.onResult(id, HASH, bad[i]);
+            assertEq(_info(10).status, 2);
+            assertEq(_info(10).failureStatus, 2);
+            assertEq(_info(10).failureReason, bytes32("bad result uri"));
+            assertEq(_info(10).uri, "");
+            assertEq(_info(10).resultHash, bytes32(0));
+            assertTrue(cal.canRetry(10));
+            vm.revertToStateAndDelete(snapshot);
         }
+        vm.prank(address(intake));
         cal.onResult(id, HASH, _repeat("a", 128));
-        vm.stopPrank();
         assertEq(bytes(_info(10).uri).length, 128);
     }
 
@@ -960,9 +976,15 @@ contract SwarmventCalendarTest is SwarmBase, SwarmWalletGas {
         _warpTo(10);
         bytes32 id = _fill(10);
         vm.prank(address(intake));
-        if (!plain) vm.expectRevert(SwarmventCalendar.BadUri.selector);
         cal.onResult(id, HASH, string(uri));
-        assertEq(_info(10).status, plain ? 3 : 1);
+        assertEq(_info(10).status, plain ? 3 : 2);
+        assertEq(_info(10).uri, plain ? string(uri) : "");
+        assertEq(_info(10).resultHash, plain ? HASH : bytes32(0));
+        if (!plain) {
+            assertEq(_info(10).failureStatus, 2);
+            assertEq(_info(10).failureReason, bytes32("bad result uri"));
+            assertTrue(cal.canRetry(10));
+        }
     }
 
     /// The callback must fit the Intake's 200,000 gas stipend in the worst case it accepts.
@@ -989,6 +1011,205 @@ contract SwarmventCalendarTest is SwarmBase, SwarmWalletGas {
     }
 
     // ---------------------------------------------------------------- retry
+
+    function test_failureOfEarlierRequestLeavesDoorOrdered() public {
+        (bytes32 oldId, bytes32 newId) = _retriedDoor(10);
+        bytes memory before = abi.encode(_info(10));
+        assertFalse(_failReq(oldId, 2, "failed"));
+        assertEq(abi.encode(_info(10)), before);
+        assertFalse(cal.canRetry(10));
+        assertTrue(_deliver(newId, URI));
+        assertEq(_info(10).uri, URI);
+    }
+
+    function test_earlierResultDeliversAfterNewestRequestFailed() public {
+        (bytes32 oldId, bytes32 newId) = _retriedDoor(10);
+        assertTrue(_failReq(newId, 1, "body_refused"));
+        assertTrue(_deliver(oldId, URI));
+        assertEq(_info(10).status, 3);
+        assertEq(_info(10).requestId, newId);
+        assertEq(_info(10).uri, URI);
+        assertFalse(cal.canRetry(10));
+    }
+
+    function testFuzz_firstResultWinsAcrossSeveralRetries(uint256 winner) public {
+        _warpTo(10);
+        bytes32[4] memory ids;
+        ids[0] = _fill(10);
+        _fund(_u(7), 3 * T);
+        for (uint256 i = 1; i < ids.length; ++i) {
+            vm.warp(block.timestamp + D);
+            vm.prank(_u(7));
+            ids[i] = cal.retry(10);
+        }
+        winner = bound(winner, 0, ids.length - 1);
+        assertTrue(_deliver(ids[winner], URI));
+        bytes memory delivered = abi.encode(_info(10));
+        for (uint256 i; i < ids.length; ++i) {
+            assertEq(cal.doorOfRequest(ids[i]), 10);
+            vm.prank(address(intake));
+            vm.expectRevert(abi.encodeWithSelector(SwarmventCalendar.NotOutstanding.selector, ids[i]));
+            cal.onResult(ids[i], keccak256("later result"), "ipfs://later/result.json");
+        }
+        assertEq(abi.encode(_info(10)), delivered);
+        assertEq(imd.balanceOf(treasury), 4 * T);
+        assertEq(imd.balanceOf(address(cal)), 0);
+    }
+
+    function test_badNewestResultFailsAndCanBeRetriedImmediately() public {
+        _warpTo(10);
+        intake.setPrice(ACTION, address(imd), 3e17);
+        bytes32 id = _fill(10);
+        SwarmventCalendar.Door memory before = _info(10);
+        assertFalse(cal.canRetry(10));
+        vm.expectEmit(address(cal));
+        emit DoorFailed(10, id, 2, bytes32("bad result uri"));
+        vm.expectEmit(address(cal));
+        emit BatchMetadataUpdate(1, 5);
+        assertTrue(_deliver(id, "https://example.test/bad uri"));
+        before.status = 2;
+        before.failureStatus = 2;
+        before.failureReason = bytes32("bad result uri");
+        assertEq(abi.encode(_info(10)), abi.encode(before));
+        assertTrue(cal.canRetry(10));
+        assertEq(imd.balanceOf(address(cal)), 2e17);
+        assertEq(imd.balanceOf(treasury), 3e17);
+        (,,,, bool pending) = intake.requests(id);
+        assertFalse(pending, "Intake completed its one callback attempt");
+
+        // No clock change and the reserve pays none of the retry's price.
+        _fund(_u(7), 3e17);
+        vm.prank(_u(7));
+        bytes32 next = cal.retry(10);
+        assertTrue(next != id);
+        assertEq(_info(10).orders, 2);
+        assertEq(_info(10).requestedAt, before.requestedAt);
+        assertEq(imd.balanceOf(_u(7)), 0);
+        assertEq(imd.balanceOf(address(cal)), 2e17);
+        assertEq(imd.balanceOf(treasury), 6e17);
+        assertEq(imd.allowance(address(cal), address(intake)), 0);
+        assertTrue(_deliver(next, URI));
+    }
+
+    function test_badEarlierResultChangesNothing() public {
+        (bytes32 oldId, bytes32 newId) = _retriedDoor(10);
+        bytes memory before = abi.encode(_info(10));
+        vm.recordLogs();
+        vm.prank(address(intake));
+        cal.onResult(oldId, HASH, "bad uri");
+        assertEq(vm.getRecordedLogs().length, 0);
+        assertEq(abi.encode(_info(10)), before);
+        assertFalse(cal.canRetry(10));
+        assertTrue(_deliver(newId, URI));
+    }
+
+    function test_badUriDoesNotOverwriteAnExistingFailure() public {
+        (bytes32 oldId, bytes32 newId) = _retriedDoor(10);
+        assertTrue(_failReq(newId, 1, "body_refused"));
+        bytes memory before = abi.encode(_info(10));
+        vm.recordLogs();
+        vm.startPrank(address(intake));
+        cal.onResult(oldId, HASH, "bad uri");
+        cal.onResult(newId, HASH, "");
+        vm.stopPrank();
+        assertEq(vm.getRecordedLogs().length, 0);
+        assertEq(abi.encode(_info(10)), before);
+        assertTrue(cal.canRetry(10));
+    }
+
+    function test_badUriStillRequiresIntakeKnownRequestAndUndeliveredDoor() public {
+        _warpTo(10);
+        bytes32 id = _fill(10);
+        vm.prank(owner);
+        vm.expectRevert(SwarmventCalendar.NotIntake.selector);
+        cal.onResult(id, HASH, "");
+        vm.prank(address(intake));
+        vm.expectRevert(abi.encodeWithSelector(SwarmventCalendar.NotOutstanding.selector, bytes32(0)));
+        cal.onResult(bytes32(0), HASH, "");
+        assertTrue(_deliver(id, URI));
+        vm.prank(address(intake));
+        vm.expectRevert(abi.encodeWithSelector(SwarmventCalendar.NotOutstanding.selector, id));
+        cal.onResult(id, HASH, "");
+        assertEq(_info(10).uri, URI);
+    }
+
+    /// Every accepting result path is measured with all calendar storage explicitly cold.
+    function test_coldResultGasOnOrderedAndFailedDoorsForNewestAndEarlierRequests() public {
+        string[4] memory labels = ["newest ordered", "earlier ordered", "newest failed", "earlier failed"];
+        string memory worst = _repeat("~", 128);
+        for (uint256 i; i < 4; ++i) {
+            uint256 day = 1 + 3 * i;
+            (bytes32 oldId, bytes32 newId) = _retriedDoor(day);
+            if (i >= 2) assertTrue(_failReq(newId, 2, "failed"));
+            bytes32 id = i % 2 == 0 ? newId : oldId;
+            bytes memory data = abi.encodeCall(SwarmventCalendar.onResult, (id, bytes32(type(uint256).max), worst));
+            _coldCallback(data, true, labels[i]);
+            assertEq(_info(day).status, 3);
+            assertEq(_info(day).resultHash, bytes32(type(uint256).max));
+            assertEq(_info(day).uri, worst);
+        }
+    }
+
+    function test_coldBadResultGasOnEveryOutstandingPath() public {
+        string[4] memory labels =
+            ["bad newest ordered", "bad earlier ordered", "bad newest failed", "bad earlier failed"];
+        // The invalid byte is last, so validation scans all four 32-byte chunks.
+        string memory bad = string.concat(_repeat("~", 127), '"');
+        for (uint256 i; i < 4; ++i) {
+            uint256 day = 1 + 3 * i;
+            (bytes32 oldId, bytes32 newId) = _retriedDoor(day);
+            if (i >= 2) assertTrue(_failReq(newId, 1, "body_refused"));
+            SwarmventCalendar.Door memory want = _info(day);
+            bytes32 id = i % 2 == 0 ? newId : oldId;
+            bytes memory data = abi.encodeCall(SwarmventCalendar.onResult, (id, HASH, bad));
+            _coldCallback(data, true, labels[i]);
+            if (i == 0) {
+                want.status = 2;
+                want.failureStatus = 2;
+                want.failureReason = bytes32("bad result uri");
+            }
+            assertEq(abi.encode(_info(day)), abi.encode(want));
+        }
+    }
+
+    function test_coldRejectedResultsAndFailureCallbacksGas() public {
+        (bytes32 oldId, bytes32 newId) = _retriedDoor(10);
+        string memory worst = _repeat("~", 128);
+        bytes memory before = abi.encode(_info(10));
+        _coldCallback(abi.encodeCall(SwarmventCalendar.onResult, (bytes32(0), HASH, worst)), false, "unknown result");
+        _coldCallback(
+            abi.encodeCall(SwarmventCalendar.onFailure, (oldId, 2, bytes32("failed"), 0, 0, "")),
+            false,
+            "earlier failure"
+        );
+        assertEq(abi.encode(_info(10)), before);
+        _coldCallback(
+            abi.encodeCall(SwarmventCalendar.onFailure, (newId, 2, bytes32("failed"), 0, 0, "")), true, "newest failure"
+        );
+        assertEq(_info(10).status, 2);
+        assertTrue(_deliver(oldId, URI));
+        before = abi.encode(_info(10));
+        _coldCallback(abi.encodeCall(SwarmventCalendar.onResult, (oldId, HASH, worst)), false, "replayed result");
+        _coldCallback(abi.encodeCall(SwarmventCalendar.onResult, (newId, HASH, worst)), false, "later result");
+        assertEq(abi.encode(_info(10)), before);
+    }
+
+    function _retriedDoor(uint256 day) internal returns (bytes32 oldId, bytes32 newId) {
+        _warpTo(day);
+        oldId = _fill(day);
+        vm.warp(block.timestamp + D);
+        _fund(_u(7), T);
+        vm.prank(_u(7));
+        newId = cal.retry(day);
+    }
+
+    function _coldCallback(bytes memory data, bool succeeds, string memory label) internal {
+        vm.cool(address(cal));
+        (bool ok, uint256 used) = intake.measure(address(cal), data);
+        assertEq(ok, succeeds, label);
+        assertLt(used, 200_000, label);
+        emit log_named_uint(label, used);
+    }
 
     function test_retryWindow() public {
         _warpTo(10);
@@ -1548,6 +1769,277 @@ contract SwarmventCalendarTest is SwarmBase, SwarmWalletGas {
 
     // ---------------------------------------------------------------- a whole season
 
+    function test_setDoorMediaRequiresADeliveredDoor() public {
+        uint256[3] memory invalidDays = [uint256(0), 25, type(uint256).max];
+        for (uint256 i; i < invalidDays.length; ++i) {
+            vm.prank(owner);
+            vm.expectRevert(abi.encodeWithSelector(SwarmventCalendar.NoSuchDoor.selector, invalidDays[i]));
+            cal.setDoorMedia(invalidDays[i], "https://example.test/print.png", "");
+        }
+        _warpTo(5);
+        _expectMediaNotDelivered(5);
+        _elf(_u(0), 5, "snow", MIN);
+        _expectMediaNotDelivered(5);
+        _elf(_u(1), 5, "candle", T);
+        _expectMediaNotDelivered(5);
+        assertTrue(_failReq(_info(5).requestId, 2, "failed"));
+        _expectMediaNotDelivered(5);
+    }
+
+    function _expectMediaNotDelivered(uint256 day) internal {
+        bytes memory before = abi.encode(_info(day));
+        vm.prank(owner);
+        vm.expectRevert(abi.encodeWithSelector(SwarmventCalendar.NotDelivered.selector, day));
+        cal.setDoorMedia(day, "https://example.test/print.png", "");
+        assertEq(abi.encode(_info(day)), before);
+    }
+
+    function test_setDoorMediaOnlyCurrentOwner() public {
+        _warpTo(6);
+        assertTrue(_deliver(_fill(6), URI));
+        address[3] memory strangers = [_u(0), writer, address(intake)];
+        for (uint256 i; i < strangers.length; ++i) {
+            vm.prank(strangers[i]);
+            vm.expectRevert(abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, strangers[i]));
+            cal.setDoorMedia(6, "https://example.test/poster.png", "https://example.test/film.mp4");
+        }
+        vm.prank(owner);
+        cal.transferOwnership(_u(7));
+        vm.prank(_u(7));
+        vm.expectRevert(abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, _u(7)));
+        cal.setDoorMedia(6, "https://example.test/poster.png", "https://example.test/film.mp4");
+        vm.prank(_u(7));
+        cal.acceptOwnership();
+        vm.prank(owner);
+        vm.expectRevert(abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, owner));
+        cal.setDoorMedia(6, "https://example.test/poster.png", "https://example.test/film.mp4");
+        vm.prank(_u(7));
+        cal.setDoorMedia(6, "https://example.test/poster.png", "https://example.test/film.mp4");
+        assertEq(vm.parseJsonString(_json(1), ".animation_url"), "https://example.test/film.mp4");
+    }
+
+    function test_setDoorMediaImageOnceUpdatesAllItsTokensAfterPromptLockAndSeason() public {
+        _warpTo(1);
+        _elf(_u(0), 1, "snow", MIN); // token 1 belongs to another door
+        _warpTo(2);
+        intake.setPrice(ACTION, address(imd), 3e17);
+        assertTrue(_deliver(_fill(2), "https://api.imd.fun/intake-results/door-two")); // tokens 2..6
+        vm.prank(_u(30));
+        assertEq(cal.take(2), 7);
+        vm.prank(_u(31));
+        assertEq(cal.take(2), 8);
+        _warpTo(3);
+        _elf(_u(0), 3, "ice", MIN); // token 9 belongs to another door
+        vm.warp(START + 30 * D);
+        vm.prank(owner);
+        cal.lockPrompts();
+        bytes memory delivered = abi.encode(_info(2));
+        bytes memory body = cal.bodyOf(2);
+        uint256 held = imd.balanceOf(address(cal));
+        uint256 spent = imd.balanceOf(treasury);
+        string memory otherMetadata = cal.tokenURI(9);
+        string memory picture = "https://example.test/renamed-winter-picture.webp";
+
+        vm.expectEmit(address(cal));
+        emit DoorMediaSet(2, picture, "");
+        vm.expectEmit(address(cal));
+        emit BatchMetadataUpdate(2, 8);
+        vm.prank(owner);
+        cal.setDoorMedia(2, picture, "");
+        assertEq(abi.encode(_info(2)), delivered, "media must not change doorInfo");
+        assertEq(cal.bodyOf(2), body);
+        assertEq(cal.tokenURI(9), otherMetadata);
+        assertEq(imd.balanceOf(address(cal)), held);
+        assertEq(imd.balanceOf(treasury), spent);
+        assertEq(imd.balanceOf(owner), 0);
+        assertEq(imd.allowance(address(cal), address(intake)), 0);
+        for (uint256 token = 2; token <= 8; ++token) {
+            string memory json = _json(token);
+            assertEq(vm.parseJsonString(json, ".image"), picture);
+            assertFalse(vm.keyExistsJson(json, ".animation_url"));
+            assertEq(vm.parseJsonString(json, ".attributes[2].value"), "delivered");
+        }
+        // Even setting the same URL twice is refused.
+        vm.startPrank(owner);
+        vm.expectRevert(SwarmventCalendar.BadUri.selector);
+        cal.setDoorMedia(2, picture, "");
+        vm.expectRevert(SwarmventCalendar.BadUri.selector);
+        cal.setDoorMedia(2, "https://example.test/another.png", "");
+        vm.stopPrank();
+        assertEq(vm.parseJsonString(_json(2), ".image"), picture);
+        // Media neither spends reserves nor interferes with other doors' refunds.
+        vm.prank(_u(0));
+        assertEq(cal.reclaim(1), MIN);
+        vm.prank(_u(0));
+        assertEq(cal.reclaim(3), MIN);
+        assertEq(imd.balanceOf(address(cal)), T - 3e17);
+    }
+
+    function test_setDoorMediaVideoOn6And24IncludingFreeTokensMintedLater() public {
+        uint256[2] memory videoDays = [uint256(6), 24];
+        string memory poster = "https://example.test/square-poster.webp";
+        string memory video = "ipfs://video-files/renamed-film.mp4";
+        for (uint256 i; i < videoDays.length; ++i) {
+            uint256 day = videoDays[i];
+            _warpTo(day);
+            uint256 first = cal.totalSupply() + 1;
+            bytes32 id = _fill(day);
+            assertTrue(_deliver(id, URI));
+            vm.prank(_u(30));
+            uint256 freeBefore = cal.take(day);
+            bytes memory delivered = abi.encode(_info(day));
+            vm.expectEmit(address(cal));
+            emit DoorMediaSet(day, poster, video);
+            vm.expectEmit(address(cal));
+            emit BatchMetadataUpdate(first, freeBefore);
+            vm.prank(owner);
+            cal.setDoorMedia(day, poster, video);
+            vm.prank(_u(31));
+            uint256 freeAfter = cal.take(day);
+            uint256[3] memory tokens = [first, freeBefore, freeAfter];
+            for (uint256 j; j < tokens.length; ++j) {
+                string memory json = _json(tokens[j]);
+                assertEq(vm.parseJsonString(json, ".image"), poster);
+                assertEq(vm.parseJsonString(json, ".animation_url"), video);
+            }
+            assertEq(abi.encode(_info(day)), delivered);
+            vm.prank(owner);
+            vm.expectRevert(SwarmventCalendar.BadUri.selector);
+            cal.setDoorMedia(day, poster, "ipfs://another-film.mp4");
+            vm.prank(address(intake));
+            vm.expectRevert(abi.encodeWithSelector(SwarmventCalendar.NotOutstanding.selector, id));
+            cal.onResult(id, HASH, "ipfs://other/result.json");
+            assertEq(vm.parseJsonString(_json(first), ".animation_url"), video);
+        }
+    }
+
+    function test_setDoorMediaRefusesAnimationOnImageAndRequiresAnimationOnBothVideoDoors() public {
+        _warpTo(5);
+        assertTrue(_deliver(_fill(5), URI));
+        vm.prank(owner);
+        vm.expectRevert(SwarmventCalendar.BadUri.selector);
+        cal.setDoorMedia(5, "https://example.test/print.png", "https://example.test/film.mp4");
+        vm.prank(owner);
+        cal.setDoorMedia(5, "https://example.test/print.png", "");
+        uint256[2] memory videoDays = [uint256(6), 24];
+        for (uint256 i; i < videoDays.length; ++i) {
+            _warpTo(videoDays[i]);
+            assertTrue(_deliver(_fill(videoDays[i]), URI));
+            vm.prank(owner);
+            vm.expectRevert(SwarmventCalendar.BadUri.selector);
+            cal.setDoorMedia(videoDays[i], "https://example.test/poster.png", "");
+            // A refused call does not consume the one setting.
+            vm.prank(owner);
+            cal.setDoorMedia(videoDays[i], "https://example.test/poster.png", "https://example.test/film.mp4");
+        }
+    }
+
+    function test_setDoorMediaRejectsEveryBadUriClassAndAccepts128Bytes() public {
+        _warpTo(6);
+        assertTrue(_deliver(_fill(6), URI));
+        bytes memory delivered = abi.encode(_info(6));
+        string memory metadata = cal.tokenURI(1);
+        string[10] memory bad = [
+            "",
+            _repeat("a", 129),
+            'https://example.test/"',
+            "https://example.test/\\",
+            "bad uri",
+            "https://example.test/\n",
+            "\xc3\xa9",
+            "\x7f",
+            "\x00",
+            string.concat(_repeat("~", 127), '"')
+        ];
+        for (uint256 i; i < bad.length; ++i) {
+            vm.startPrank(owner);
+            vm.expectRevert(SwarmventCalendar.BadUri.selector);
+            cal.setDoorMedia(6, bad[i], "https://example.test/film.mp4");
+            vm.expectRevert(SwarmventCalendar.BadUri.selector);
+            cal.setDoorMedia(6, "https://example.test/poster.png", bad[i]);
+            vm.stopPrank();
+            assertEq(cal.tokenURI(1), metadata);
+            assertEq(abi.encode(_info(6)), delivered);
+        }
+        string memory maximum = string.concat("https://example.test/", _repeat("~", 107));
+        assertEq(bytes(maximum).length, 128);
+        vm.prank(owner);
+        cal.setDoorMedia(6, maximum, maximum);
+        assertEq(vm.parseJsonString(_json(1), ".image"), maximum);
+        assertEq(vm.parseJsonString(_json(1), ".animation_url"), maximum);
+    }
+
+    function testFuzz_mediaUriRuleMatchesReference(uint256 len, uint256 pos, uint8 c, bool animation) public {
+        len = bound(len, 0, 129);
+        bytes memory raw = bytes(_repeat("a", len));
+        if (len != 0) raw[bound(pos, 0, len - 1)] = bytes1(c);
+        bool valid = len > 0 && len <= 128 && c >= 0x21 && c <= 0x7e && c != 0x22 && c != 0x5c;
+        _warpTo(6);
+        assertTrue(_deliver(_fill(6), URI));
+        string memory picture = animation ? "https://example.test/poster.png" : string(raw);
+        string memory video = animation ? string(raw) : "https://example.test/film.mp4";
+        vm.prank(owner);
+        if (!valid) vm.expectRevert(SwarmventCalendar.BadUri.selector);
+        cal.setDoorMedia(6, picture, video);
+        if (valid) {
+            assertEq(vm.parseJsonString(_json(1), ".image"), picture);
+            assertEq(vm.parseJsonString(_json(1), ".animation_url"), video);
+        }
+    }
+
+    function testFuzz_unfundedDoorCollectingUntilEndThenClosed(uint256 day, uint256 raised) public {
+        day = bound(day, 1, 24);
+        raised = bound(raised, MIN, T - 1);
+        _warpTo(day);
+        _elf(_u(0), day, "snow", raised);
+        bytes memory stored = abi.encode(_info(day));
+        assertEq(vm.parseJsonString(_json(1), ".attributes[2].value"), "collecting");
+        vm.warp(START + day * D - 1);
+        assertEq(vm.parseJsonString(_json(1), ".attributes[2].value"), "collecting");
+        vm.warp(START + day * D);
+        assertEq(vm.parseJsonString(_json(1), ".attributes[2].value"), "closed");
+        assertEq(abi.encode(_info(day)), stored);
+        assertEq(_info(day).status, 0);
+        assertEq(_info(day).orders, 0);
+        assertFalse(cal.canRetry(day));
+        vm.prank(_u(0));
+        assertEq(cal.reclaim(day), raised);
+        assertEq(vm.parseJsonString(_json(1), ".attributes[2].value"), "closed");
+        assertEq(abi.encode(_info(day)), stored);
+        assertEq(cal.ownerOf(1), _u(0));
+    }
+
+    function test_fundedDoorNeverShowsClosedAfterItsDay() public {
+        _warpTo(24);
+        bytes32 id = _fill(24);
+        vm.warp(START + 30 * D);
+        assertEq(vm.parseJsonString(_json(1), ".attributes[2].value"), "ordered");
+        assertTrue(_failReq(id, 2, "failed"));
+        assertEq(vm.parseJsonString(_json(1), ".attributes[2].value"), "failed");
+        vm.prank(address(intake));
+        cal.onResult(id, HASH, URI);
+        assertEq(vm.parseJsonString(_json(1), ".attributes[2].value"), "delivered");
+    }
+
+    function test_bodyBytesForEveryDoorAndWordCountStayExact() public {
+        for (uint256 day = 1; day <= 24; ++day) {
+            _warpTo(day);
+            string memory phrase;
+            for (uint256 count; count <= 5; ++count) {
+                if (count != 0) {
+                    string memory word = _word(count - 1);
+                    phrase = count == 1 ? word : string.concat(phrase, " ", word);
+                    _elf(_u(count - 1), day, word, MIN);
+                }
+                string memory number = vm.toString(day);
+                string memory want =
+                    day == 6 ? _video6(number, phrase) : day == 24 ? _video24(number, phrase) : _image(number, phrase);
+                assertEq(cal.bodyOf(day), bytes(want));
+                if (count == 5) assertEq(intake.lastBody(), bytes(want));
+            }
+        }
+    }
+
     function test_wholeSeasonWithAMovedClock() public {
         vm.warp(START - 1);
         assertEq(cal.today(), 0);
@@ -1930,8 +2422,10 @@ contract SwarmHandler is Test {
             : intake.complete(
                 id, 2, bytes32(0), "", abi.encode(id, uint8(2), bytes32("failed"), uint16(0), uint16(0), "")
             );
-        if (delivered) _flag("a stale answer was accepted");
-        if (cal.doorInfo(day).status != before) _flag("a stale answer moved the door");
+        bool shouldDeliver = asResult && (before == 1 || before == 2);
+        if (delivered != shouldDeliver) _flag("late result acceptance differs from the door's state");
+        if (cal.doorInfo(day).status != (shouldDeliver ? 3 : before)) _flag("late callback set the wrong state");
+        if (shouldDeliver) wasDelivered[day] = true;
     }
 
     function retry(uint256 actorSeed, uint256 daySeed) external {

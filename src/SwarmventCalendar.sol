@@ -30,19 +30,20 @@ import {IIntake} from "./IIntake.sol";
 ///                        + sum over ordered doors of (THRESHOLD - price of the first order)
 ///
 /// The second term is the reserve each ordered door keeps; nothing can spend it. There is no
-/// withdrawal, and the owner can only edit the prompts (until `lockPrompts`) and hand on ownership.
+/// withdrawal. The owner can edit the prompts (until `lockPrompts`), set a delivered door's media
+/// once, and hand on ownership. Setting media never moves IMD.
 contract SwarmventCalendar is ERC721, IERC4906, ReentrancyGuard, Ownable2Step {
     using SafeERC20 for IERC20;
     using Strings for uint256;
 
     /// @notice Everything recorded about a door.
     struct Door {
-        /// STATUS_COLLECTING (also after a day that did not raise THRESHOLD), STATUS_ORDERED,
-        /// STATUS_FAILED or STATUS_DELIVERED.
+        /// STATUS_COLLECTING (also after a day that did not raise THRESHOLD, shown as "closed" in
+        /// metadata), STATUS_ORDERED, STATUS_FAILED or STATUS_DELIVERED.
         uint8 status;
         /// Words paid so far, 0 to 5.
         uint8 wordCount;
-        /// The status of the last failure the Intake reported (1 refused, 2 ended without a result).
+        /// The last failure status (1 refused, 2 ended without a result or returned a bad URI).
         uint8 failureStatus;
         /// How many times the door was ordered: 1 after THRESHOLD was reached, more after retries.
         uint16 orders;
@@ -54,7 +55,7 @@ contract SwarmventCalendar is ERC721, IERC4906, ReentrancyGuard, Ownable2Step {
         uint40 deliveredAt;
         /// IMD paid in by elves, 0 to THRESHOLD. Refunds do not lower it.
         uint128 raised;
-        /// The outstanding request, the only one whose result or failure is accepted.
+        /// The newest request; only its failure is accepted. Any known request may deliver the door.
         bytes32 requestId;
         /// keccak-256 of the result document, as the Intake reported it. Unsigned.
         bytes32 resultHash;
@@ -107,6 +108,7 @@ contract SwarmventCalendar is ERC721, IERC4906, ReentrancyGuard, Ownable2Step {
     );
     event DoorDelivered(uint256 indexed day, bytes32 indexed requestId, bytes32 resultHash, string uri);
     event DoorFailed(uint256 indexed day, bytes32 indexed requestId, uint8 status, bytes32 reason);
+    event DoorMediaSet(uint256 indexed day, string image, string animation);
     event Taken(uint256 indexed day, address indexed wallet, uint256 tokenId);
     event Reclaimed(uint256 indexed day, address indexed wallet, uint256 amount);
     event PromptSet(uint8 indexed kind);
@@ -193,12 +195,19 @@ contract SwarmventCalendar is ERC721, IERC4906, ReentrancyGuard, Ownable2Step {
     /// @dev tokenId => day << 8 | slot.
     mapping(uint256 tokenId => uint256) private _tokenDoor;
     Prompt[3] private _prompts;
+    /// @dev Separate from Door so doorInfo and the delivered result document stay unchanged.
+    /// A nonempty image means the door's one media correction has been used.
+    mapping(uint256 day => string) private _doorImage;
+    mapping(uint256 day => string) private _doorAnimation;
+    /// @dev Free tokens are minted after the elves, on the same day, so the door's tokens remain
+    /// contiguous. Remember the last one to notify every holder when media is set later.
+    mapping(uint256 day => uint256) private _lastFreeToken;
 
     /// @dev Calls no other contract: the Intake and the token are first used by `elf`.
     /// @param intake_ The Intake (version 2).
     /// @param imd_ The IMD token.
     /// @param action_ The action id, `bytes32("job.open@job-1")`.
-    /// @param owner_ The owner, who may edit the prompts until they are locked. Ownable emits
+    /// @param owner_ The owner, who may edit unlocked prompts and set each delivered door's media once. Ownable emits
     /// OwnershipTransferred(0, owner_) and reverts on a zero owner.
     constructor(address intake_, address imd_, bytes32 action_, address owner_)
         ERC721("Swarmvent Calendar", "SWARMVENT")
@@ -265,7 +274,8 @@ contract SwarmventCalendar is ERC721, IERC4906, ReentrancyGuard, Ownable2Step {
 
     /// @notice Orders a door again, with the same words and the current prompt, when its order failed
     /// or has had no answer for RETRY_AFTER, also after the door's day. Anyone may; the sender pays
-    /// the full live price in IMD. A late answer to the request this replaces is refused.
+    /// the full live price in IMD. The first valid result from any of the door's requests delivers
+    /// it, including a late result from before this retry. Only the newest request may fail it.
     function retry(uint256 day) external nonReentrant returns (bytes32 requestId) {
         if (!canRetry(day)) revert NotRetryable(day);
         uint256 price = intake.priceOf(action, address(imd));
@@ -284,6 +294,7 @@ contract SwarmventCalendar is ERC721, IERC4906, ReentrancyGuard, Ownable2Step {
         hasTaken[day][msg.sender] = true;
         tokenId = ++totalSupply;
         _tokenDoor[tokenId] = day << 8;
+        _lastFreeToken[day] = tokenId;
         _mint(msg.sender, tokenId);
         emit Taken(day, msg.sender, tokenId);
     }
@@ -336,11 +347,24 @@ contract SwarmventCalendar is ERC721, IERC4906, ReentrancyGuard, Ownable2Step {
 
     // ---- what the Intake calls back ----
 
-    /// @notice A door's result, from the Intake only and for the outstanding request only, once.
-    /// Stores and emits; the artwork is pinned beside `uri`.
+    /// @notice A door's result, from the Intake only. Any known request may deliver an ORDERED or
+    /// FAILED door; the first valid result wins, and further results revert NotOutstanding.
+    /// An invalid URI fails the newest ORDERED request with status 2 and reason "bad result uri",
+    /// allowing an immediate retry. An invalid URI from an earlier request or for a FAILED door
+    /// is ignored. No IMD moves.
     function onResult(bytes32 requestId, bytes32 resultHash, string calldata uri) external {
-        (uint256 day, Door storage door) = _outstanding(requestId);
-        _checkUri(uri);
+        if (msg.sender != address(intake)) revert NotIntake();
+        uint256 day = doorOfRequest[requestId];
+        Door storage door = _doors[day];
+        if (day == 0 || (door.status != STATUS_ORDERED && door.status != STATUS_FAILED)) {
+            revert NotOutstanding(requestId);
+        }
+        if (!_validUri(uri)) {
+            if (door.status == STATUS_ORDERED && door.requestId == requestId) {
+                _recordFailure(day, door, requestId, 2, bytes32("bad result uri"));
+            }
+            return;
+        }
         door.status = STATUS_DELIVERED;
         door.deliveredAt = uint40(block.timestamp);
         door.resultHash = resultHash;
@@ -350,9 +374,14 @@ contract SwarmventCalendar is ERC721, IERC4906, ReentrancyGuard, Ownable2Step {
     }
 
     /// @notice The Intake refused the order (status 1) or the work ended without a result (status 2).
-    /// Stores and emits; never pays anything back. `retry` then orders the door again.
+    /// Only the newest request of an ORDERED door may fail it; earlier failures revert
+    /// NotOutstanding without changing the door. Stores and emits; never pays anything back.
     function onFailure(bytes32 requestId, uint8 status, bytes32 reason, uint16, uint16, bytes calldata) external {
         (uint256 day, Door storage door) = _outstanding(requestId);
+        _recordFailure(day, door, requestId, status, reason);
+    }
+
+    function _recordFailure(uint256 day, Door storage door, bytes32 requestId, uint8 status, bytes32 reason) private {
         door.status = STATUS_FAILED;
         door.failureStatus = status;
         door.failureReason = reason;
@@ -371,6 +400,27 @@ contract SwarmventCalendar is ERC721, IERC4906, ReentrancyGuard, Ownable2Step {
     }
 
     // ---- owner ----
+
+    /// @notice Sets full media URLs once for a DELIVERED door, even after `lockPrompts` or its day.
+    /// `image` is the print (image doors) or poster (doors 6 and 24). `animation` must be empty on
+    /// image doors and a valid video URI on doors 6 and 24. Each nonempty URI follows onResult's
+    /// rule. BadUri also rejects a second setting. The result document and doorInfo never change;
+    /// every token of this door gets a metadata update. No IMD moves.
+    function setDoorMedia(uint256 day, string calldata image, string calldata animation) external onlyOwner {
+        Door storage door = _door(day);
+        if (door.status != STATUS_DELIVERED) revert NotDelivered(day);
+        if (bytes(_doorImage[day]).length != 0) revert BadUri();
+        _checkUri(image);
+        if (_kindOf(day) == KIND_IMAGE) {
+            if (bytes(animation).length != 0) revert BadUri();
+        } else {
+            _checkUri(animation);
+        }
+        _doorImage[day] = image;
+        _doorAnimation[day] = animation;
+        emit DoorMediaSet(day, image, animation);
+        _doorMetadataUpdate(day, door);
+    }
 
     /// @notice Replaces one prompt kind (0 every door but 6 and 24, 1 door 6, 2 door 24). It reaches
     /// every later order and retry. Owner only, not after `lockPrompts`; 1 to 7,000 bytes together.
@@ -463,13 +513,20 @@ contract SwarmventCalendar is ERC721, IERC4906, ReentrancyGuard, Ownable2Step {
     }
 
     /// @notice Onchain metadata. Before delivery the image is an SVG of the closed door; after, it is
-    /// the artwork beside the result document (doors 6 and 24: a poster and a video).
+    /// the artwork beside the result document (doors 6 and 24: a poster and a video), or the full
+    /// URLs from setDoorMedia. An unfunded door is shown as "closed" once its day ends; its stored
+    /// status remains STATUS_COLLECTING.
     function tokenURI(uint256 tokenId) public view override returns (string memory) {
         (uint256 day, uint256 slot) = tokenDoor(tokenId);
         Door storage door = _doors[day];
         string memory media;
         if (door.status != STATUS_DELIVERED) {
             media = string.concat('"image":"data:image/svg+xml;base64,', Base64.encode(bytes(svgOf(day))), '"');
+        } else if (bytes(_doorImage[day]).length != 0) {
+            media = string.concat('"image":"', _doorImage[day], '"');
+            if (_kindOf(day) != KIND_IMAGE) {
+                media = string.concat(media, ',"animation_url":"', _doorAnimation[day], '"');
+            }
         } else if (_kindOf(day) == KIND_IMAGE) {
             media = string.concat('"image":"', _beside(door.uri, PRINT_FILE), '"');
         } else {
@@ -483,7 +540,9 @@ contract SwarmventCalendar is ERC721, IERC4906, ReentrancyGuard, Ownable2Step {
             '},{"trait_type":"phrase","value":"',
             _phrase(door),
             '"},{"trait_type":"status","value":"',
-            _statusName(door.status),
+            door.status == STATUS_COLLECTING && door.raised < THRESHOLD && block.timestamp >= _doorEnd(day)
+                ? "closed"
+                : _statusName(door.status),
             '"}'
         );
         if (slot != 0) {
@@ -533,11 +592,12 @@ contract SwarmventCalendar is ERC721, IERC4906, ReentrancyGuard, Ownable2Step {
         return KIND_IMAGE;
     }
 
-    /// @dev The door's elf tokens, whose metadata shows its status and phrase. Free tokens exist only
-    /// after delivery, which is final, so they never need an update.
+    /// @dev All of the door's contiguous tokens, including any free tokens minted after delivery.
+    /// A media correction must notify their holders too.
     function _doorMetadataUpdate(uint256 day, Door storage door) private {
         uint256 first = _firstToken[day];
-        emit BatchMetadataUpdate(first, first + door.wordCount - 1);
+        uint256 last = _lastFreeToken[day];
+        emit BatchMetadataUpdate(first, last == 0 ? first + door.wordCount - 1 : last);
     }
 
     /// @dev a to z only, 1 to 20 letters, not "pepe" (the prompt names pepe already): nothing that
@@ -552,13 +612,19 @@ contract SwarmventCalendar is ERC721, IERC4906, ReentrancyGuard, Ownable2Step {
         }
     }
 
-    /// @dev 1 to `MAX_URI_BYTES` bytes of printable ASCII with no quote and no backslash, so the URI
+    /// @dev 1 to `MAX_URI_BYTES` bytes in 0x21 to 0x7e with no quote and no backslash, so the URI
     /// is plain JSON string content in `tokenURI` and storing it has a known worst cost. Checked 32
     /// bytes at a time to leave `onResult` its margin under 200,000 gas.
     function _checkUri(string calldata uri) private pure {
+        if (!_validUri(uri)) revert BadUri();
+    }
+
+    /// @dev The same URI rule for callbacks and owner-set media, without reverting so a bad result
+    /// can be recorded as a failure within the Intake's one callback attempt.
+    function _validUri(string calldata uri) private pure returns (bool) {
         bytes calldata b = bytes(uri);
         uint256 length = b.length;
-        if (length == 0 || length > MAX_URI_BYTES) revert BadUri();
+        if (length == 0 || length > MAX_URI_BYTES) return false;
         for (uint256 i; i < length; i += 32) {
             uint256 chunk;
             if (length - i >= 32) {
@@ -567,8 +633,9 @@ contract SwarmventCalendar is ERC721, IERC4906, ReentrancyGuard, Ownable2Step {
                 // The last, short chunk: the bytes it lacks read as zero and are filled with "0".
                 chunk = uint256(bytes32(b[i:length])) | ((ONES * 0x30) >> ((length - i) * 8));
             }
-            if (!_plain(chunk)) revert BadUri();
+            if (!_plain(chunk)) return false;
         }
+        return true;
     }
 
     /// @dev Whether each of the 32 bytes of `chunk` is 0x21 to 0x7e and neither `"` nor `\`.
