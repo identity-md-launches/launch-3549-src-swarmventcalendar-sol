@@ -41,8 +41,8 @@ interface IIntakeRequests {
 ///
 /// The second term is the reserve each ordered door keeps; nothing can spend it. There is no
 /// withdrawal. The owner can edit the prompts (until `lockPrompts`), set a delivered or retryable
-/// door's media once (which delivers a retryable door), skip paid words in later orders while a
-/// door is retryable, reopen a delivered door once, and hand on ownership in two steps. None of
+/// door's media once (which delivers a retryable door), skip paid words from later orders once a
+/// door has been ordered, reopen a delivered door once, and hand on ownership in two steps. None of
 /// these moves IMD.
 contract SwarmventCalendar is ERC721, IERC4906, ReentrancyGuard, Ownable2Step {
     using SafeERC20 for IERC20;
@@ -232,8 +232,8 @@ contract SwarmventCalendar is ERC721, IERC4906, ReentrancyGuard, Ownable2Step {
     /// @param imd_ The IMD token.
     /// @param action_ The action id, `bytes32("job.open@job-1")`.
     /// @param owner_ The owner, who may edit unlocked prompts, set each delivered or retryable
-    /// door's media once, skip words while retryable and reopen each delivered door once. Ownable
-    /// emits OwnershipTransferred(0, owner_) and reverts on a zero owner.
+    /// door's media once, skip words from later bodies after the first order and reopen each
+    /// delivered door once. Ownable emits OwnershipTransferred(0, owner_) and reverts on a zero owner.
     constructor(address intake_, address imd_, bytes32 action_, address owner_)
         ERC721("Swarmvent Calendar", "SWARMVENT")
         Ownable(owner_)
@@ -464,13 +464,15 @@ contract SwarmventCalendar is ERC721, IERC4906, ReentrancyGuard, Ownable2Step {
         _doorMetadataUpdate(day, door);
     }
 
-    /// @notice Omits one paid word from later order bodies, only while `canRetry(day)` is true.
+    /// @notice Omits one paid word from later order bodies once the door has been ordered.
+    /// Available on ORDERED (including pending requests), FAILED and DELIVERED doors. A COLLECTING
+    /// door reverts NotRetryable. An outstanding request keeps its body and may still deliver.
     /// Owner only, even after `lockPrompts`. Slot 1 to 5 must hold an unskipped word, and at least
     /// one paid word must remain, otherwise BadSlot is raised. Words remain in every other view,
     /// including tokenURI and the SVG. Emits WordSkipped; no IMD moves.
     function skipWord(uint256 day, uint8 slot) external onlyOwner {
-        if (!canRetry(day)) revert NotRetryable(day);
-        Door storage door = _doors[day];
+        Door storage door = _door(day);
+        if (door.status == STATUS_COLLECTING) revert NotRetryable(day);
         if (slot == 0 || slot > door.wordCount) revert BadSlot(slot);
         uint8 bit = uint8(1 << (slot - 1));
         uint8 skipped = skippedWords[day];

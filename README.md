@@ -10,8 +10,9 @@ This change is the follow-up of an external audit, made before deployment:
 1. **`setDoorMedia` also delivers an `ORDERED` door while `canRetry(day)` is true**: as soon as
    the Intake completes its newest request without a usable callback, or 48 hours after that
    request. It remains available on `DELIVERED` and `FAILED` doors, once per door.
-2. **The owner can skip a paid word in later orders** with `skipWord(day, slot)`, while the
-   door is retryable. At least one paid word must remain. All paid words stay in the NFTs and SVG.
+2. **Once a door has been ordered, the owner can skip a paid word from later orders** with
+   `skipWord(day, slot)`, even while a request is pending or after delivery. At least one paid
+   word must remain in the order body. All paid words stay in the NFTs and SVG.
 
 Nothing is deployed by this repository change. The predecessor contract `FiveWords`, its tests
 and its ABI remain in the repository untouched; they are not part of the launch.
@@ -110,8 +111,9 @@ The Intake attempts each request's callback once under a 200,000 gas allowance. 
 newest URI as failure avoids losing that attempt to a revert. If the attempt is lost anyway (out
 of gas, or a failure the Intake completed without arguments), the Intake's `completed` flag makes
 the door retryable at once; if the Intake never completes the request, the 48 hour timeout does.
-In either case the owner can also finish the door by setting its media, or skip words before
-someone pays for a retry. A fresh retry starts its own timeout and completion check.
+In either case the owner can also finish the door by setting its media. A fresh retry starts
+its own timeout and completion check. The owner can skip a word as soon as the first order is
+sent. If someone has already paid for a retry, the skip applies to orders sent after that retry.
 
 ### Leaving words out of later orders
 
@@ -122,9 +124,9 @@ skipWord(uint256 day, uint8 slot)             // onlyOwner
 skippedWords(uint256 day) returns (uint8)     // bit slot-1 is set for each skipped word
 ```
 
-- `canRetry(day)` must be true, otherwise the call reverts `NotRetryable(day)`. This includes
-  `FAILED` doors (also reopened doors), and `ORDERED` doors whose newest request completed or
-  whose 48 hour timeout elapsed. Invalid days revert `NoSuchDoor`.
+- `ORDERED`, `FAILED` and `DELIVERED` doors accept skips, including while the newest request
+  is outstanding. A `COLLECTING` door reverts `NotRetryable(day)`, even after its day ends
+  unfilled. Invalid days revert `NoSuchDoor`.
 - Slots are numbered 1–5 in payment order. An empty slot, an out-of-range slot, an already
   skipped slot or the last unskipped word reverts `BadSlot(uint8 slot)`.
 - Each accepted call permanently sets that slot's bit and emits
@@ -226,7 +228,7 @@ uses OpenZeppelin `Ownable2Step`. The owner can:
 
 - edit each of the three prompt kinds with `setPrompt` until `lockPrompts`;
 - set each delivered or retryable door's media once with `setDoorMedia`;
-- skip paid words from later order bodies with `skipWord` while a door is retryable;
+- skip paid words from later order bodies with `skipWord` any time after the first order;
 - reopen each delivered door once with `reopenDoor`, while its media is not set;
 - hand on ownership in two steps (`transferOwnership`, then `acceptOwnership`).
 
@@ -234,14 +236,14 @@ Renouncing ownership makes any unused owner operations unavailable.
 
 Every existing function signature, event, error, constructor argument, the `Door` struct's field
 order, the prompts and every constant remain unchanged, including `RETRY_AFTER = 172800`.
-The public additions of this change are `skipWord(uint256,uint8)`, `skippedWords(uint256)`,
-`BadSlot(uint8)` and `WordSkipped(uint256 indexed day,uint8 slot)`. `bodyOf(day)` returns the
+`skipWord(uint256,uint8)` uses the existing `skippedWords(uint256)` mask, `BadSlot(uint8)`
+error and `WordSkipped(uint256 indexed day,uint8 slot)` event. `bodyOf(day)` returns the
 exact request bytes with skipped words omitted; all default prompts remain unchanged. Tests
 compare the original expected bytes for all 24 doors at every word count without skips.
 
 The Intake writer is trusted for the unsigned result hash, URI and failures, and the Intake for
 its `completed` flag: a flag set without a callback enables a paid retry and the owner's media
-and word-skipping operations.
+setting.
 The owner is trusted to choose correct media URLs, which cannot be changed once set, and to
 reopen only a door whose result is unusable: reopening hides the delivered artwork until a new
 result or the owner's media delivers the door again, and costs whoever retries the live price.
@@ -270,7 +272,7 @@ optimizer enabled with 200 runs, and `bytecode_hash = "none"`.
 
 ```sh
 forge build
-FOUNDRY_FUZZ_SEED=0xf9b2bf1a0c4eb00032e30a7b00e1fe5dfc529427001893b6f0625e381889e52a forge test
+FOUNDRY_FUZZ_SEED=0x3ea19b91f03389583fabd7e877d5cf4c216bb0d69eea58ec9572d0f580c27eef forge test
 ```
 
 `test/SwarmventCalendar.t.sol` covers payments, refunds, retries, callback authentication,
@@ -286,9 +288,9 @@ change cover:
   unchanged balances, one-time setting and rejection of every late result, retry and reopening;
 - media refused on `COLLECTING` doors and before the newest request qualifies, including
   immediately after retries of failed and reopened doors; unchanged URI and animation rules;
-- `skipWord` permissions, retry eligibility, invalid and empty slots, repeated skips and the
+- `skipWord` permissions on each door status, invalid and empty slots, repeated skips and the
   last word; the event and bitmask, unchanged paid words, metadata and balances, exact filtered
-  bodies sent on retry, prompt locking, silent completions, timeout and reopening;
+  bodies sent before and after a skip, prompt locking, silent completions, late results and reopening;
 - fuzzing across door kinds, word counts and skip order, and a runtime-size check below 24,576
   bytes.
 

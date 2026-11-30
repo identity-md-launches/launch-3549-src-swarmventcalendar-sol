@@ -3045,7 +3045,6 @@ contract SwarmventCalendarTest is SwarmBase, SwarmWalletGas {
         cal.setDoorMedia(day, picture, animation);
         vm.expectRevert(abi.encodeWithSelector(SwarmventCalendar.NotRetryable.selector, day));
         cal.reopenDoor(day);
-        vm.expectRevert(abi.encodeWithSelector(SwarmventCalendar.NotRetryable.selector, day));
         cal.skipWord(day, 1);
         vm.stopPrank();
         vm.expectRevert(abi.encodeWithSelector(SwarmventCalendar.NotRetryable.selector, day));
@@ -3224,7 +3223,7 @@ contract SwarmventCalendarTest is SwarmBase, SwarmWalletGas {
         assertEq(cal.skippedWords(5), 1);
     }
 
-    function test_skipWordRejectsInvalidDaysAndNonRetryableDoors() public {
+    function test_skipWordRejectsInvalidDaysAndCollectingDoors() public {
         uint256[3] memory invalid = [uint256(0), 25, type(uint256).max];
         for (uint256 i; i < invalid.length; ++i) {
             vm.prank(owner);
@@ -3237,16 +3236,38 @@ contract SwarmventCalendarTest is SwarmBase, SwarmWalletGas {
         _expectSkipNotRetryable(5);
         _warpTo(6);
         _expectSkipNotRetryable(5); // closed, but still COLLECTING
+    }
+
+    function test_skipWordBeforeRefusalAndAfterAStrangersRetry() public {
+        _warpTo(6);
         bytes32 id = _fill(6);
-        _expectSkipNotRetryable(6);
+        assertFalse(cal.canRetry(6));
+        vm.prank(owner);
+        cal.skipWord(6, 1);
+        assertEq(intake.lastBody(), bytes(_video6("6", "candle sleigh cocoa mittens star")));
         assertTrue(_failReq(id, 1, "body_refused"));
-        _fund(_u(7), T);
+        _fund(_u(7), 2 * T);
         vm.prank(_u(7));
         bytes32 next = cal.retry(6);
-        _expectSkipNotRetryable(6);
-        assertTrue(_deliver(next, URI));
+        bytes memory retryBody = bytes(_video6("6", "sleigh cocoa mittens star"));
+        assertEq(intake.lastBody(), retryBody);
+        assertFalse(cal.canRetry(6));
+        vm.prank(owner);
+        cal.skipWord(6, 3);
+        assertEq(intake.lastBody(), retryBody);
+        bytes memory laterBody = bytes(_video6("6", "sleigh mittens star"));
+        assertEq(cal.bodyOf(6), laterBody);
+        assertTrue(_failReq(next, 1, "body_refused"));
+        vm.prank(_u(7));
+        bytes32 last = cal.retry(6);
+        assertEq(intake.lastBody(), laterBody);
+        assertTrue(_deliver(last, URI));
         vm.warp(block.timestamp + 48 hours);
-        _expectSkipNotRetryable(6);
+        vm.prank(owner);
+        cal.skipWord(6, 5);
+        assertEq(cal.skippedWords(6), 21);
+        assertEq(intake.lastBody(), laterBody);
+        assertEq(cal.bodyOf(6), bytes(_video6("6", "sleigh mittens")));
     }
 
     function test_skipWordRejectsEmptyInvalidRepeatedAndLastSlots() public {
@@ -3269,6 +3290,23 @@ contract SwarmventCalendarTest is SwarmBase, SwarmWalletGas {
         assertTrue(_failReq(_info(7).requestId, 2, "blocked"));
         _expectBadSlot(7, 1);
         assertEq(cal.skippedWords(7), 0);
+    }
+
+    function test_skipWordBadSlotsOnOrderedAndDeliveredDoors() public {
+        _warpTo(5);
+        _elf(_u(0), 5, "snow", MIN);
+        _elf(_u(1), 5, "star", T);
+        vm.prank(owner);
+        cal.skipWord(5, 1);
+        for (uint256 i; i < 2; ++i) {
+            if (i == 1) assertTrue(_deliver(_info(5).requestId, URI));
+            _expectBadSlot(5, 0);
+            _expectBadSlot(5, 3); // empty slot
+            _expectBadSlot(5, 6);
+            _expectBadSlot(5, type(uint8).max);
+            _expectBadSlot(5, 1); // already skipped
+            _expectBadSlot(5, 2); // last word
+        }
     }
 
     function test_skipWordChangesOnlyLaterBodiesAndKeepsEveryPaidWord() public {
@@ -3329,15 +3367,23 @@ contract SwarmventCalendarTest is SwarmBase, SwarmWalletGas {
         assertEq(intake.lastBody(), bytes(_video6("6", "sleigh mittens")));
         assertEq(cal.bodyOf(6), intake.lastBody());
         assertEq(cal.skippedWords(6), 21);
-        _expectSkipNotRetryable(6);
+        vm.prank(owner);
+        cal.skipWord(6, 2);
+        assertEq(cal.bodyOf(6), bytes(_video6("6", "mittens")));
+        assertEq(intake.lastBody(), bytes(_video6("6", "sleigh mittens")));
+        _assertFiveElfTokensKeepTheirWords();
         assertTrue(_deliver(next, URI));
+        _assertFiveElfTokensKeepTheirWords();
+        assertEq(cal.svgOf(6), svg);
+        assertEq(cal.skippedWords(6), 23);
+    }
+
+    function _assertFiveElfTokensKeepTheirWords() internal view {
         for (uint256 token = 1; token <= 5; ++token) {
             string memory json = _json(token);
             assertEq(vm.parseJsonString(json, ".attributes[1].value"), "candle sleigh cocoa mittens star");
             assertEq(vm.parseJsonString(json, ".attributes[4].value"), _word(token - 1));
         }
-        assertEq(cal.svgOf(6), svg);
-        assertEq(cal.skippedWords(6), 21);
     }
 
     function test_skipWordOnOrderedAfterEitherSilentCompletion() public {
@@ -3366,23 +3412,28 @@ contract SwarmventCalendarTest is SwarmBase, SwarmWalletGas {
             vm.prank(_u(7));
             cal.retry(day);
             assertEq(intake.lastBody(), body);
-            _expectSkipNotRetryable(day);
+            vm.prank(owner);
+            cal.skipWord(day, 1);
+            assertEq(cal.bodyOf(day), bytes(_image(vm.toString(day), "sleigh mittens star")));
+            assertEq(intake.lastBody(), body);
         }
     }
 
-    function test_skipWordUsesNewestCompletionOnly() public {
+    function test_skipWordWorksBeforeAndAfterNewestCompletion() public {
         (bytes32 oldId, bytes32 newId) = _retriedDoor(10);
         vm.prank(writer);
         assertFalse(intake.complete(oldId, 2, bytes32(0), "", ""));
-        _expectSkipNotRetryable(10);
+        vm.prank(owner);
+        cal.skipWord(10, 2);
+        assertEq(cal.skippedWords(10), 2);
         _expectMediaNotDelivered(10);
         vm.prank(writer);
         assertFalse(intake.complete(newId, 2, bytes32(0), "", ""));
         vm.prank(owner);
         cal.skipWord(10, 5);
-        assertEq(cal.skippedWords(10), 16);
+        assertEq(cal.skippedWords(10), 18);
         _assertOrderedMediaDelivery(10, 1, 5);
-        assertEq(cal.skippedWords(10), 16);
+        assertEq(cal.skippedWords(10), 19);
     }
 
     function test_skipWordAt48HoursKeepsLateResultsAndSurvivesReopening() public {
@@ -3390,29 +3441,40 @@ contract SwarmventCalendarTest is SwarmBase, SwarmWalletGas {
         bytes32 id = _fill(24);
         uint256 requestedAt = _info(24).requestedAt;
         vm.warp(requestedAt + 48 hours - 1);
-        _expectSkipNotRetryable(24);
-        vm.warp(requestedAt + 48 hours);
         assertFalse(_completed(id));
+        assertFalse(cal.canRetry(24));
         vm.mockCallRevert(address(intake), abi.encodeWithSelector(IIntakeRequests.requests.selector), "no getter");
+        vm.prank(owner);
+        cal.skipWord(24, 3);
+        vm.warp(requestedAt + 48 hours);
         vm.prank(owner);
         cal.skipWord(24, 5);
         vm.clearMockedCalls();
-        assertEq(cal.bodyOf(24), bytes(_video24("24", "candle sleigh cocoa mittens")));
+        assertEq(cal.bodyOf(24), bytes(_video24("24", "candle sleigh mittens")));
+        assertEq(intake.lastBody(), bytes(_video24("24", "candle sleigh cocoa mittens star")));
         assertTrue(_deliver(id, URI), "skipping does not invalidate a paid request's late result");
-        _expectSkipNotRetryable(24);
-        vm.startPrank(owner);
-        cal.reopenDoor(24);
+        assertEq(_info(24).status, cal.STATUS_DELIVERED());
+        assertEq(_info(24).requestId, id);
+        vm.prank(owner);
         cal.lockPrompts();
+        vm.prank(owner);
         cal.skipWord(24, 1);
-        vm.stopPrank();
-        assertEq(cal.skippedWords(24), 17);
-        assertEq(cal.bodyOf(24), bytes(_video24("24", "sleigh cocoa mittens")));
+        _assertFiveElfTokensKeepTheirWords();
+        vm.prank(owner);
+        cal.reopenDoor(24);
+        _assertFiveElfTokensKeepTheirWords();
+        bytes memory body = bytes(_video24("24", "sleigh mittens"));
+        assertEq(cal.bodyOf(24), body);
         _fund(_u(7), T);
         vm.prank(_u(7));
         cal.retry(24);
-        _expectSkipNotRetryable(24);
-        assertEq(intake.lastBody(), bytes(_video24("24", "sleigh cocoa mittens")));
-        assertEq(cal.skippedWords(24), 17);
+        assertEq(intake.lastBody(), body);
+        vm.prank(owner);
+        cal.skipWord(24, 4);
+        assertEq(intake.lastBody(), body);
+        assertEq(cal.bodyOf(24), bytes(_video24("24", "sleigh")));
+        assertEq(cal.skippedWords(24), 29);
+        _assertFiveElfTokensKeepTheirWords();
     }
 
     function test_skipWordSelectsTheSlotEvenWhenWordsRepeat() public {
@@ -3891,7 +3953,7 @@ contract SwarmHandler is Test {
             if (skipped[day] & (1 << i) == 0) ++remaining;
         }
         uint8 bit = slot == 0 ? 0 : uint8(1 << (slot - 1));
-        bool expectOk = retryRule(day) && slot != 0 && slot <= d.wordCount && skipped[day] & bit == 0 && remaining > 1;
+        bool expectOk = wasOrdered[day] && slot != 0 && slot <= d.wordCount && skipped[day] & bit == 0 && remaining > 1;
         uint256 held = imd.balanceOf(address(cal));
         vm.prank(owner);
         try cal.skipWord(day, slot) {
