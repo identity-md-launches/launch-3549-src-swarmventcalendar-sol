@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.26;
 
-import {Test} from "forge-std/Test.sol";
+import {Test, Vm} from "forge-std/Test.sol";
 import {ERC20} from "@openzeppelin/contracts/token/ERC20/ERC20.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {Ownable} from "@openzeppelin/contracts/access/Ownable.sol";
 import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
 import {IERC721Errors} from "@openzeppelin/contracts/interfaces/draft-IERC6093.sol";
-import {SwarmventCalendar} from "src/SwarmventCalendar.sol";
+import {SwarmventCalendar, IIntakeRequests} from "src/SwarmventCalendar.sol";
 import {IIntake} from "src/IIntake.sol";
 
 // =====================================================================================================
@@ -40,10 +40,13 @@ contract SwarmShortIMD is ERC20 {
     }
 }
 
-/// @notice A copy of the repository's Intake mock (the live Intake v2's rules as a client sees them):
-/// reverts on an unsold action, below the price and on an empty body; records the payer, target and
-/// both selectors; pulls exactly `amount` and forwards it to the treasury; only its writer completes,
-/// calling the target once with `selector ++ args` under 200,000 gas inside a try.
+/// @notice The live Intake v2's rules as a client sees them: reverts on an unsold action, below the
+/// price and on an empty body; records the payer, target and result selector in `requests` (the
+/// layout of Intake v2's public getter) and the failure selector in `failureSelectorOf`; pulls
+/// exactly `amount` and forwards it to the treasury; only its writer completes, once per request.
+/// `complete` marks the request completed first and then calls the target once with
+/// `selector ++ args` under 200,000 gas inside a try, so a callback that reverts or runs out of gas
+/// leaves the request completed and the client unchanged.
 contract SwarmIntake is IIntake {
     enum Mode {
         Normal,
@@ -55,10 +58,9 @@ contract SwarmIntake is IIntake {
 
     struct Request {
         address payer;
-        address target;
-        bytes4 selector;
-        bytes4 onFailure;
-        bool pending;
+        address callbackTarget;
+        bytes4 callbackSelector;
+        bool completed;
     }
 
     error ActionNotSold(bytes32 action, address asset);
@@ -94,6 +96,9 @@ contract SwarmIntake is IIntake {
     uint256 public requestCount;
     mapping(bytes32 => mapping(address => uint256)) public prices;
     mapping(bytes32 => Request) public requests;
+    mapping(bytes32 => bytes4) public failureSelectorOf;
+    /// @dev What `complete` forwards to the callback. A test lowers it to make a callback run out of gas.
+    uint256 public callbackGas = CALLBACK_GAS;
 
     constructor(address treasury_, address writer_) {
         treasury = treasury_;
@@ -102,6 +107,10 @@ contract SwarmIntake is IIntake {
 
     function setPrice(bytes32 action, address asset, uint256 price) external {
         prices[action][asset] = price;
+    }
+
+    function setCallbackGas(uint256 callbackGas_) external {
+        callbackGas = callbackGas_;
     }
 
     function setMode(Mode mode_, bytes calldata reenterData_) external {
@@ -133,7 +142,8 @@ contract SwarmIntake is IIntake {
         if (body.length > 16 * 1024) revert BodyTooLong();
 
         requestId = mode == Mode.SameId ? lastRequestId : keccak256(abi.encode(block.chainid, address(this), ++nonce));
-        requests[requestId] = Request(msg.sender, callback.target, callback.selector, onFailure, true);
+        requests[requestId] = Request(msg.sender, callback.target, callback.selector, false);
+        failureSelectorOf[requestId] = onFailure;
         lastRequestId = requestId;
         lastBody = body;
         requestCount++;
@@ -156,12 +166,14 @@ contract SwarmIntake is IIntake {
     {
         if (msg.sender != writer) revert NotWriter();
         Request storage r = requests[requestId];
-        if (!r.pending) revert NotPending(requestId);
-        r.pending = false;
-        bytes4 selector = status == 0 ? r.selector : r.onFailure;
-        if (r.target != address(0) && selector != bytes4(0)) {
-            if (gasleft() < CALLBACK_GAS * 64 / 63 + 10_000) revert OutOfGas();
-            (delivered,) = r.target.call{gas: CALLBACK_GAS}(bytes.concat(selector, args));
+        if (r.payer == address(0) || r.completed) revert NotPending(requestId);
+        // As in Intake v2: completed before the one callback attempt, whatever that attempt does.
+        r.completed = true;
+        bytes4 selector = status == 0 ? r.callbackSelector : failureSelectorOf[requestId];
+        if (r.callbackTarget != address(0) && selector != bytes4(0)) {
+            uint256 stipend = callbackGas;
+            if (gasleft() < stipend * 64 / 63 + 10_000) revert OutOfGas();
+            (delivered,) = r.callbackTarget.call{gas: stipend}(bytes.concat(selector, args));
         }
         emit Completed(requestId, status, resultHash, uri, delivered);
     }
@@ -351,7 +363,7 @@ contract SwarmventCalendarTest is SwarmBase, SwarmWalletGas {
         assertEq(c.DOOR_LENGTH(), 86400);
         assertEq(c.THRESHOLD(), 5e17);
         assertEq(c.MIN_PAYMENT(), 1e17);
-        assertEq(c.RETRY_AFTER(), 86400);
+        assertEq(c.RETRY_AFTER(), 172800);
         // The launch's action argument is "job.open@job-1" right-padded, not a hash.
         assertEq(ACTION, bytes32("job.open@job-1"));
     }
@@ -677,12 +689,12 @@ contract SwarmventCalendarTest is SwarmBase, SwarmWalletGas {
         assertEq(cal.doorOfRequest(id), 7);
         assertEq(intake.requestCount(), 1);
         assertEq(intake.lastBody(), cal.bodyOf(7));
-        (address payer, address target, bytes4 sel, bytes4 onFail, bool pending) = intake.requests(id);
+        (address payer, address target, bytes4 sel, bool completed) = intake.requests(id);
         assertEq(payer, address(cal));
         assertEq(target, address(cal));
         assertEq(sel, SwarmventCalendar.onResult.selector);
-        assertEq(onFail, SwarmventCalendar.onFailure.selector);
-        assertTrue(pending);
+        assertEq(intake.failureSelectorOf(id), SwarmventCalendar.onFailure.selector);
+        assertFalse(completed);
         // Exactly the price left; the rest stays as reserve and nothing stays approved.
         assertEq(imd.balanceOf(treasury), 4e17);
         assertEq(imd.balanceOf(address(cal)), 1e17);
@@ -894,17 +906,18 @@ contract SwarmventCalendarTest is SwarmBase, SwarmWalletGas {
     function test_oldRequestAcceptedAfterRetry() public {
         _warpTo(10);
         bytes32 oldId = _fill(10);
-        vm.warp(block.timestamp + D);
+        vm.warp(block.timestamp + 2 * D);
         _fund(_u(7), T);
         vm.prank(_u(7));
         bytes32 newId = cal.retry(10);
         assertTrue(newId != oldId);
+        assertEq(_info(10).requestId, newId, "a retry names the new request");
         // The first valid result wins, even though another request is now the newest.
         vm.expectEmit(address(cal));
         emit DoorDelivered(10, oldId, HASH, URI);
         assertTrue(_deliver(oldId, URI));
         assertEq(_info(10).status, 3);
-        assertEq(_info(10).requestId, newId);
+        assertEq(_info(10).requestId, oldId, "doorInfo names the request that delivered");
         assertEq(cal.doorOfRequest(oldId), 10);
         vm.startPrank(address(intake));
         vm.expectRevert(abi.encodeWithSelector(SwarmventCalendar.NotOutstanding.selector, newId));
@@ -916,6 +929,7 @@ contract SwarmventCalendarTest is SwarmBase, SwarmWalletGas {
         assertEq(_info(10).status, 3);
         assertEq(_info(10).resultHash, HASH);
         assertEq(_info(10).uri, URI);
+        assertEq(_info(10).requestId, oldId, "a refused later result does not rename the delivery");
     }
 
     function test_resultForAnotherDoorsRequestDoesNotCross() public {
@@ -1025,9 +1039,10 @@ contract SwarmventCalendarTest is SwarmBase, SwarmWalletGas {
     function test_earlierResultDeliversAfterNewestRequestFailed() public {
         (bytes32 oldId, bytes32 newId) = _retriedDoor(10);
         assertTrue(_failReq(newId, 1, "body_refused"));
+        assertEq(_info(10).requestId, newId, "a failure leaves the newest request named");
         assertTrue(_deliver(oldId, URI));
         assertEq(_info(10).status, 3);
-        assertEq(_info(10).requestId, newId);
+        assertEq(_info(10).requestId, oldId, "doorInfo names the request that delivered");
         assertEq(_info(10).uri, URI);
         assertFalse(cal.canRetry(10));
     }
@@ -1038,12 +1053,14 @@ contract SwarmventCalendarTest is SwarmBase, SwarmWalletGas {
         ids[0] = _fill(10);
         _fund(_u(7), 3 * T);
         for (uint256 i = 1; i < ids.length; ++i) {
-            vm.warp(block.timestamp + D);
+            vm.warp(block.timestamp + 2 * D);
             vm.prank(_u(7));
             ids[i] = cal.retry(10);
+            assertEq(_info(10).requestId, ids[i]);
         }
         winner = bound(winner, 0, ids.length - 1);
         assertTrue(_deliver(ids[winner], URI));
+        assertEq(_info(10).requestId, ids[winner]);
         bytes memory delivered = abi.encode(_info(10));
         for (uint256 i; i < ids.length; ++i) {
             assertEq(cal.doorOfRequest(ids[i]), 10);
@@ -1074,8 +1091,8 @@ contract SwarmventCalendarTest is SwarmBase, SwarmWalletGas {
         assertTrue(cal.canRetry(10));
         assertEq(imd.balanceOf(address(cal)), 2e17);
         assertEq(imd.balanceOf(treasury), 3e17);
-        (,,,, bool pending) = intake.requests(id);
-        assertFalse(pending, "Intake completed its one callback attempt");
+        (,,, bool completed) = intake.requests(id);
+        assertTrue(completed, "Intake completed its one callback attempt");
 
         // No clock change and the reserve pays none of the retry's price.
         _fund(_u(7), 3e17);
@@ -1197,7 +1214,7 @@ contract SwarmventCalendarTest is SwarmBase, SwarmWalletGas {
     function _retriedDoor(uint256 day) internal returns (bytes32 oldId, bytes32 newId) {
         _warpTo(day);
         oldId = _fill(day);
-        vm.warp(block.timestamp + D);
+        vm.warp(block.timestamp + 2 * D);
         _fund(_u(7), T);
         vm.prank(_u(7));
         newId = cal.retry(day);
@@ -1221,15 +1238,26 @@ contract SwarmventCalendarTest is SwarmBase, SwarmWalletGas {
         cal.retry(10);
         bytes32 id = _fill(10);
         uint256 at = block.timestamp;
-        vm.warp(at + D - 1);
+        // One day, the window before the audit follow-up, is no longer enough.
+        vm.warp(at + D);
+        assertFalse(cal.canRetry(10));
         vm.prank(_u(7));
         vm.expectRevert(abi.encodeWithSelector(SwarmventCalendar.NotRetryable.selector, 10));
         cal.retry(10);
-        vm.warp(at + D);
+        vm.warp(at + 2 * D - 1);
+        assertFalse(cal.canRetry(10));
+        vm.prank(_u(7));
+        vm.expectRevert(abi.encodeWithSelector(SwarmventCalendar.NotRetryable.selector, 10));
+        cal.retry(10);
+        assertEq(_info(10).orders, 1);
+        vm.warp(at + 2 * D);
+        assertEq(block.timestamp, at + cal.RETRY_AFTER());
         assertTrue(cal.canRetry(10));
         vm.prank(_u(7));
         bytes32 id2 = cal.retry(10);
         assertTrue(id2 != id);
+        assertEq(_info(10).requestedAt, at + 2 * D);
+        assertFalse(cal.canRetry(10));
         // Delivered: never again.
         _deliver(id2, URI);
         vm.warp(at + 5 * D);
@@ -1782,8 +1810,31 @@ contract SwarmventCalendarTest is SwarmBase, SwarmWalletGas {
         _expectMediaNotDelivered(5);
         _elf(_u(1), 5, "candle", T);
         _expectMediaNotDelivered(5);
-        assertTrue(_failReq(_info(5).requestId, 2, "failed"));
-        _expectMediaNotDelivered(5);
+        // A FAILED door no longer reverts NotDelivered: its media is accepted and delivers it.
+        bytes32 id = _info(5).requestId;
+        assertTrue(_failReq(id, 2, "failed"));
+        vm.prank(owner);
+        cal.setDoorMedia(5, "https://example.test/print.png", "");
+        assertEq(_info(5).status, 3);
+        assertEq(_info(5).deliveredAt, block.timestamp);
+        // ORDERED again after a retry, and ORDERED with a request the Intake completed without an
+        // answer: both still refused.
+        _warpTo(7);
+        id = _fill(7);
+        assertTrue(_failReq(id, 2, "failed"));
+        _fund(_u(7), T);
+        vm.prank(_u(7));
+        id = cal.retry(7);
+        _expectMediaNotDelivered(7);
+        vm.prank(writer);
+        assertFalse(intake.complete(id, 2, bytes32(0), "", ""));
+        assertTrue(cal.canRetry(7));
+        _expectMediaNotDelivered(7);
+        // An unfunded door after its day, shown as "closed", is still COLLECTING.
+        _warpTo(8);
+        _elf(_u(0), 8, "snow", MIN);
+        vm.warp(START + 8 * D);
+        _expectMediaNotDelivered(8);
     }
 
     function _expectMediaNotDelivered(uint256 day) internal {
@@ -2183,6 +2234,755 @@ contract SwarmventCalendarTest is SwarmBase, SwarmWalletGas {
         assertEq(_info(14).status, 3);
     }
 
+    // ---------------------------------------------------------------- reopenDoor
+
+    /// A door filled, delivered with URI and reopened by the owner. Tokens 1 to 5 if it is the first door.
+    function _reopenedDoor(uint256 day) internal returns (bytes32 id) {
+        _warpTo(day);
+        id = _fill(day);
+        assertTrue(_deliver(id, URI));
+        vm.prank(owner);
+        cal.reopenDoor(day);
+    }
+
+    function _expectReopenNotDelivered(uint256 day) internal {
+        bytes memory before = abi.encode(_info(day));
+        vm.prank(owner);
+        vm.expectRevert(abi.encodeWithSelector(SwarmventCalendar.NotDelivered.selector, day));
+        cal.reopenDoor(day);
+        assertEq(abi.encode(_info(day)), before);
+        assertFalse(cal.reopened(day));
+    }
+
+    function test_reopenDoorOnlyCurrentOwner() public {
+        _warpTo(10);
+        assertTrue(_deliver(_fill(10), URI));
+        bytes memory before = abi.encode(_info(10));
+        address[3] memory strangers = [_u(0), writer, address(intake)];
+        for (uint256 i; i < strangers.length; ++i) {
+            vm.prank(strangers[i]);
+            vm.expectRevert(abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, strangers[i]));
+            cal.reopenDoor(10);
+        }
+        // A pending owner is not the owner yet, and the former owner is none after the handover.
+        vm.prank(owner);
+        cal.transferOwnership(_u(7));
+        vm.prank(_u(7));
+        vm.expectRevert(abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, _u(7)));
+        cal.reopenDoor(10);
+        assertEq(abi.encode(_info(10)), before);
+        assertFalse(cal.reopened(10));
+        assertFalse(cal.canRetry(10));
+        vm.prank(_u(7));
+        cal.acceptOwnership();
+        vm.prank(owner);
+        vm.expectRevert(abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, owner));
+        cal.reopenDoor(10);
+        vm.prank(_u(7));
+        cal.reopenDoor(10);
+        assertTrue(cal.reopened(10));
+        assertEq(_info(10).status, 2);
+    }
+
+    function test_reopenDoorRefusedUnlessDelivered() public {
+        uint256[3] memory invalidDays = [uint256(0), 25, type(uint256).max];
+        for (uint256 i; i < invalidDays.length; ++i) {
+            vm.prank(owner);
+            vm.expectRevert(abi.encodeWithSelector(SwarmventCalendar.NoSuchDoor.selector, invalidDays[i]));
+            cal.reopenDoor(invalidDays[i]);
+        }
+        _warpTo(5);
+        _expectReopenNotDelivered(5); // collecting, no word yet
+        _elf(_u(0), 5, "snow", MIN);
+        _expectReopenNotDelivered(5); // collecting
+        _elf(_u(1), 5, "candle", T);
+        _expectReopenNotDelivered(5); // ordered
+        bytes32 id = _info(5).requestId;
+        vm.prank(writer);
+        assertFalse(intake.complete(id, 2, bytes32(0), "", ""));
+        _expectReopenNotDelivered(5); // ordered, completed by the Intake without an answer
+        _fund(_u(7), T);
+        vm.prank(_u(7));
+        id = cal.retry(5);
+        assertTrue(_failReq(id, 2, "failed"));
+        _expectReopenNotDelivered(5); // failed
+        // An unfunded door after its day ("closed") is still COLLECTING.
+        _warpTo(6);
+        _elf(_u(0), 6, "snow", MIN);
+        vm.warp(START + 6 * D);
+        _expectReopenNotDelivered(6);
+        assertEq(_info(5).status, 2);
+    }
+
+    function test_reopenDoorRefusedAfterSetDoorMedia() public {
+        _warpTo(10);
+        assertTrue(_deliver(_fill(10), URI));
+        vm.prank(owner);
+        cal.setDoorMedia(10, "https://example.test/print.png", "");
+        bytes memory before = abi.encode(_info(10));
+        vm.prank(owner);
+        vm.expectRevert(abi.encodeWithSelector(SwarmventCalendar.NotRetryable.selector, 10));
+        cal.reopenDoor(10);
+        assertEq(abi.encode(_info(10)), before);
+        assertFalse(cal.reopened(10));
+        assertFalse(cal.canRetry(10));
+        assertEq(vm.parseJsonString(_json(1), ".image"), "https://example.test/print.png");
+        // A failed door that setDoorMedia delivered cannot be reopened either.
+        _warpTo(11);
+        assertTrue(_failReq(_fill(11), 2, "failed"));
+        vm.prank(owner);
+        cal.setDoorMedia(11, "https://example.test/eleven.png", "");
+        vm.prank(owner);
+        vm.expectRevert(abi.encodeWithSelector(SwarmventCalendar.NotRetryable.selector, 11));
+        cal.reopenDoor(11);
+        assertEq(_info(11).status, 3);
+        assertFalse(cal.reopened(11));
+    }
+
+    function test_reopenDoorOnlyOncePerDoor() public {
+        _reopenedDoor(10);
+        assertTrue(cal.reopened(10));
+        // Not DELIVERED now: FAILED, then ORDERED.
+        _expectReopenStatus(10);
+        _fund(_u(7), T);
+        vm.prank(_u(7));
+        bytes32 id2 = cal.retry(10);
+        _expectReopenStatus(10);
+        assertTrue(_deliver(id2, "ipfs://second/result.json"));
+        // Delivered a second time: the one reopening is used.
+        bytes memory before = abi.encode(_info(10));
+        vm.prank(owner);
+        vm.expectRevert(abi.encodeWithSelector(SwarmventCalendar.NotRetryable.selector, 10));
+        cal.reopenDoor(10);
+        assertEq(abi.encode(_info(10)), before);
+        assertEq(_info(10).status, 3);
+        assertFalse(cal.canRetry(10));
+        // The second delivery can still be corrected with media; each door has its own reopening.
+        vm.prank(owner);
+        cal.setDoorMedia(10, "https://example.test/second.png", "");
+        _warpTo(11);
+        assertTrue(_deliver(_fill(11), URI));
+        assertFalse(cal.reopened(11));
+        vm.prank(owner);
+        cal.reopenDoor(11);
+        assertTrue(cal.reopened(11));
+    }
+
+    function _expectReopenStatus(uint256 day) internal {
+        vm.prank(owner);
+        vm.expectRevert(abi.encodeWithSelector(SwarmventCalendar.NotDelivered.selector, day));
+        cal.reopenDoor(day);
+        assertTrue(cal.reopened(day));
+    }
+
+    function test_reopenDoorFailsTheDoorKeepsItsResultAndMovesNoIMD() public {
+        intake.setPrice(ACTION, address(imd), 3e17);
+        _warpTo(10);
+        bytes32 id = _fill(10); // tokens 1 to 5
+        assertTrue(_deliver(id, URI));
+        vm.prank(_u(30));
+        assertEq(cal.take(10), 6);
+        SwarmventCalendar.Door memory want = _info(10);
+        bytes memory body = cal.bodyOf(10);
+        assertFalse(cal.canRetry(10));
+        vm.warp(block.timestamp + 2 hours);
+
+        vm.recordLogs();
+        vm.prank(owner);
+        cal.reopenDoor(10);
+        Vm.Log[] memory logs = vm.getRecordedLogs();
+        assertEq(logs.length, 2, "DoorFailed and one metadata update");
+        assertEq(logs[0].topics[0], keccak256("DoorFailed(uint256,bytes32,uint8,bytes32)"));
+        assertEq(logs[0].topics[1], bytes32(uint256(10)));
+        assertEq(logs[0].topics[2], id);
+        assertEq(logs[0].data, abi.encode(uint8(2), bytes32("reopened")));
+        assertEq(logs[1].topics[0], keccak256("BatchMetadataUpdate(uint256,uint256)"));
+        assertEq(logs[1].data, abi.encode(uint256(1), uint256(6)), "the free token is notified too");
+
+        // FAILED with status 2 and "reopened"; uri, resultHash, deliveredAt and requestId stay.
+        want.status = 2;
+        want.failureStatus = 2;
+        want.failureReason = 0x72656f70656e6564000000000000000000000000000000000000000000000000;
+        assertEq(abi.encode(_info(10)), abi.encode(want));
+        assertEq(_info(10).failureReason, bytes32("reopened"));
+        assertEq(_info(10).uri, URI);
+        assertEq(_info(10).resultHash, HASH);
+        assertEq(_info(10).deliveredAt, block.timestamp - 2 hours);
+        assertTrue(cal.reopened(10));
+        assertTrue(cal.canRetry(10), "retryable at once");
+        assertEq(cal.bodyOf(10), body);
+        assertEq(imd.balanceOf(address(cal)), 2e17);
+        assertEq(imd.balanceOf(treasury), 3e17);
+        assertEq(imd.balanceOf(owner), 0);
+        assertEq(imd.allowance(address(cal), address(intake)), 0);
+        // The tokens show the closed door again, and take is closed while it is not DELIVERED.
+        string memory json = _json(6);
+        assertTrue(_startsWith(vm.parseJsonString(json, ".image"), "data:image/svg+xml;base64,"));
+        assertEq(vm.parseJsonString(json, ".attributes[2].value"), "failed");
+        vm.prank(_u(31));
+        vm.expectRevert(abi.encodeWithSelector(SwarmventCalendar.NotDelivered.selector, 10));
+        cal.take(10);
+    }
+
+    function test_reopenedDoorRetriesTheSameWordsAndItsResultDeliversAgain() public {
+        intake.setPrice(ACTION, address(imd), 3e17);
+        bytes32 id = _reopenedDoor(10);
+        uint256 firstDelivery = block.timestamp;
+        vm.warp(block.timestamp + 1 hours);
+        // Anyone retries, with no wait, and pays the whole live price.
+        _fund(_u(7), 3e17);
+        bytes32 next = intake.nextId();
+        vm.expectEmit(address(cal));
+        emit DoorOrdered(10, next, _u(7), 3e17, 2);
+        vm.prank(_u(7));
+        assertEq(cal.retry(10), next);
+        assertTrue(next != id);
+        assertEq(string(intake.lastBody()), _image("10", "candle sleigh cocoa mittens star"));
+        assertEq(imd.balanceOf(_u(7)), 0);
+        assertEq(imd.balanceOf(address(cal)), 2e17, "the reserve is untouched");
+        assertEq(imd.balanceOf(treasury), 6e17);
+        SwarmventCalendar.Door memory d = _info(10);
+        assertEq(d.status, 1);
+        assertEq(d.orders, 2);
+        assertEq(d.requestId, next);
+        assertEq(d.uri, URI, "the old result stays until a new one replaces it");
+        assertEq(d.resultHash, HASH);
+        assertEq(d.deliveredAt, firstDelivery);
+        assertFalse(cal.canRetry(10));
+        vm.prank(_u(31));
+        vm.expectRevert(abi.encodeWithSelector(SwarmventCalendar.NotDelivered.selector, 10));
+        cal.take(10);
+
+        vm.warp(block.timestamp + 30 minutes);
+        string memory uri2 = "ipfs://bafynewartwork/result.json";
+        bytes32 hash2 = keccak256("second document");
+        vm.expectEmit(address(cal));
+        emit DoorDelivered(10, next, hash2, uri2);
+        vm.expectEmit(address(cal));
+        emit BatchMetadataUpdate(1, 5);
+        vm.prank(writer);
+        assertTrue(intake.complete(next, 0, hash2, uri2, abi.encode(next, hash2, uri2)));
+        d = _info(10);
+        assertEq(d.status, 3);
+        assertEq(d.uri, uri2);
+        assertEq(d.resultHash, hash2);
+        assertEq(d.requestId, next);
+        assertEq(d.deliveredAt, block.timestamp);
+        assertEq(d.failureReason, bytes32("reopened"), "the last failure stays readable");
+        assertEq(vm.parseJsonString(_json(1), ".image"), "ipfs://bafynewartwork/artifacts/print.png");
+        assertEq(vm.parseJsonString(_json(1), ".attributes[2].value"), "delivered");
+        // Still the door's day: take is open again.
+        vm.prank(_u(31));
+        assertEq(cal.take(10), 6);
+        assertFalse(cal.canRetry(10));
+    }
+
+    /// After a retry an earlier request delivered, so the reopening names that request; the newest
+    /// request is still owed by the Intake and its result delivers the reopened door without a retry.
+    function test_reopenDoorNamesTheDeliveringRequestAndALateResultDeliversAgain() public {
+        (bytes32 oldId, bytes32 newId) = _retriedDoor(10);
+        assertTrue(_deliver(oldId, URI));
+        assertEq(_info(10).requestId, oldId);
+        vm.expectEmit(address(cal));
+        emit DoorFailed(10, oldId, 2, bytes32("reopened"));
+        vm.prank(owner);
+        cal.reopenDoor(10);
+        assertEq(_info(10).requestId, oldId);
+        // A failure cannot overwrite the reopening: the door is not ORDERED.
+        vm.prank(address(intake));
+        vm.expectRevert(abi.encodeWithSelector(SwarmventCalendar.NotOutstanding.selector, newId));
+        cal.onFailure(newId, 2, "failed", 0, 0, "");
+        assertEq(_info(10).failureReason, bytes32("reopened"));
+        assertTrue(_deliver(newId, "ipfs://late/result.json"));
+        assertEq(_info(10).status, 3);
+        assertEq(_info(10).requestId, newId);
+        assertEq(_info(10).uri, "ipfs://late/result.json");
+        assertEq(_info(10).orders, 2);
+        assertFalse(cal.canRetry(10));
+    }
+
+    function test_setDoorMediaDeliversAReopenedDoor() public {
+        bytes32 id = _reopenedDoor(10);
+        uint256 firstDelivery = block.timestamp;
+        vm.warp(block.timestamp + 3 hours);
+        vm.prank(owner);
+        cal.setDoorMedia(10, "https://example.test/fixed.png", "");
+        SwarmventCalendar.Door memory d = _info(10);
+        assertEq(d.status, 3);
+        assertEq(d.deliveredAt, firstDelivery + 3 hours);
+        assertEq(d.uri, URI);
+        assertEq(d.resultHash, HASH);
+        assertEq(d.requestId, id);
+        assertEq(vm.parseJsonString(_json(1), ".image"), "https://example.test/fixed.png");
+        assertFalse(cal.canRetry(10));
+        vm.prank(_u(7));
+        vm.expectRevert(abi.encodeWithSelector(SwarmventCalendar.NotRetryable.selector, 10));
+        cal.retry(10);
+    }
+
+    function test_reopenDoorAfterTheSeasonAndPromptLock() public {
+        _warpTo(24);
+        bytes32 id = _fill(24);
+        assertTrue(_deliver(id, URI));
+        vm.warp(START + 90 * D);
+        vm.startPrank(owner);
+        cal.lockPrompts();
+        cal.reopenDoor(24);
+        vm.stopPrank();
+        assertTrue(cal.canRetry(24));
+        _fund(_u(7), T);
+        vm.prank(_u(7));
+        bytes32 next = cal.retry(24);
+        assertEq(string(intake.lastBody()), _video24("24", "candle sleigh cocoa mittens star"));
+        assertTrue(_deliver(next, "ipfs://film/result.json"));
+        assertEq(vm.parseJsonString(_json(1), ".animation_url"), "ipfs://film/artifacts/video.mp4");
+    }
+
+    /// A result for a reopened door overwrites a stored 128-byte URI: measured cold like the others.
+    function test_coldResultGasOnAReopenedDoor() public {
+        string[3] memory labels = ["reopened, 128 bytes over 128", "reopened, 1 byte over 128", "reopened, bad uri"];
+        string memory worst = _repeat("~", 128);
+        for (uint256 i; i < 3; ++i) {
+            uint256 day = 1 + 3 * i;
+            (bytes32 oldId, bytes32 newId) = _retriedDoor(day);
+            assertTrue(_deliver(oldId, worst));
+            vm.prank(owner);
+            cal.reopenDoor(day);
+            string memory next = i == 0 ? _repeat("z", 128) : i == 1 ? "x" : string.concat(_repeat("z", 127), '"');
+            bytes memory data = abi.encodeCall(SwarmventCalendar.onResult, (newId, bytes32(uint256(7)), next));
+            _coldCallback(data, true, labels[i]);
+            SwarmventCalendar.Door memory d = _info(day);
+            if (i < 2) {
+                assertEq(d.status, 3);
+                assertEq(d.uri, next);
+                assertEq(d.resultHash, bytes32(uint256(7)));
+                assertEq(d.requestId, newId);
+            } else {
+                // A bad URI for a FAILED door is ignored.
+                assertEq(d.status, 2);
+                assertEq(d.uri, worst);
+                assertEq(d.requestId, oldId);
+                assertEq(d.failureReason, bytes32("reopened"));
+            }
+        }
+    }
+
+    function testFuzz_reopenDoorOnlyFromDelivered(uint256 day, uint256 state, bool media) public {
+        day = bound(day, 1, 24);
+        state = bound(state, 0, 3);
+        _warpTo(day);
+        if (state == 0) {
+            _elf(_u(0), day, "snow", MIN);
+        } else {
+            bytes32 id = _fill(day);
+            if (state == 2) assertTrue(_failReq(id, 1, "refused"));
+            if (state == 3) assertTrue(_deliver(id, URI));
+        }
+        assertEq(_info(day).status, state);
+        // Media is accepted on a FAILED or a DELIVERED door, and delivers the failed one.
+        bool mediaUsed = media && state >= 2;
+        if (mediaUsed) {
+            vm.prank(owner);
+            cal.setDoorMedia(
+                day, "https://example.test/poster.png", day == 6 || day == 24 ? "https://example.test/film.mp4" : ""
+            );
+            assertEq(_info(day).status, 3);
+        }
+        bool ok = state == 3 && !mediaUsed;
+        vm.prank(owner);
+        if (mediaUsed) {
+            vm.expectRevert(abi.encodeWithSelector(SwarmventCalendar.NotRetryable.selector, day));
+        } else if (!ok) {
+            vm.expectRevert(abi.encodeWithSelector(SwarmventCalendar.NotDelivered.selector, day));
+        }
+        cal.reopenDoor(day);
+        assertEq(cal.reopened(day), ok);
+        assertEq(_info(day).status, ok ? 2 : mediaUsed ? 3 : state);
+        assertEq(cal.canRetry(day), _info(day).status == 2);
+    }
+
+    // ---------------------------------------------------------------- setDoorMedia on a failed door
+
+    function test_setDoorMediaDeliversAFailedDoor() public {
+        intake.setPrice(ACTION, address(imd), 3e17);
+        _warpTo(5);
+        bytes32 id = _fill(5); // tokens 1 to 5
+        assertTrue(_failReq(id, 2, "blocked"));
+        SwarmventCalendar.Door memory want = _info(5);
+        assertEq(want.deliveredAt, 0);
+        vm.warp(block.timestamp + 2 hours);
+        string memory picture = "https://example.test/hand-made.png";
+
+        vm.recordLogs();
+        vm.prank(owner);
+        cal.setDoorMedia(5, picture, "");
+        Vm.Log[] memory logs = vm.getRecordedLogs();
+        assertEq(logs.length, 2, "DoorMediaSet and one metadata update");
+        assertEq(logs[0].topics[0], keccak256("DoorMediaSet(uint256,string,string)"));
+        assertEq(logs[0].topics[1], bytes32(uint256(5)));
+        assertEq(logs[0].data, abi.encode(picture, ""));
+        assertEq(logs[1].topics[0], keccak256("BatchMetadataUpdate(uint256,uint256)"));
+        assertEq(logs[1].data, abi.encode(uint256(1), uint256(5)));
+
+        // DELIVERED now; uri, resultHash, requestId and the failure record stay as they were.
+        want.status = 3;
+        want.deliveredAt = uint40(block.timestamp);
+        assertEq(abi.encode(_info(5)), abi.encode(want));
+        assertEq(_info(5).uri, "");
+        assertEq(_info(5).resultHash, bytes32(0));
+        assertEq(_info(5).requestId, id);
+        assertFalse(cal.canRetry(5));
+        for (uint256 token = 1; token <= 5; ++token) {
+            string memory json = _json(token);
+            assertEq(vm.parseJsonString(json, ".image"), picture);
+            assertFalse(vm.keyExistsJson(json, ".animation_url"));
+            assertEq(vm.parseJsonString(json, ".attributes[2].value"), "delivered");
+        }
+        assertEq(imd.balanceOf(address(cal)), 2e17);
+        assertEq(imd.balanceOf(treasury), 3e17);
+        assertEq(imd.balanceOf(owner), 0);
+        // Still once per door, no retry, and take is open on the door's day.
+        vm.prank(owner);
+        vm.expectRevert(SwarmventCalendar.BadUri.selector);
+        cal.setDoorMedia(5, "https://example.test/another.png", "");
+        _fund(_u(7), T);
+        vm.prank(_u(7));
+        vm.expectRevert(abi.encodeWithSelector(SwarmventCalendar.NotRetryable.selector, 5));
+        cal.retry(5);
+        vm.prank(_u(30));
+        assertEq(cal.take(5), 6);
+        assertEq(vm.parseJsonString(_json(6), ".image"), picture);
+        assertEq(abi.encode(_info(5)), abi.encode(want));
+    }
+
+    function test_resultAfterSetDoorMediaOnAFailedDoorRevertsNotOutstanding() public {
+        (bytes32 oldId, bytes32 newId) = _retriedDoor(7);
+        assertTrue(_failReq(newId, 1, "body_refused"));
+        vm.prank(owner);
+        cal.setDoorMedia(7, "https://example.test/seven.png", "");
+        bytes memory delivered = abi.encode(_info(7));
+        vm.startPrank(address(intake));
+        vm.expectRevert(abi.encodeWithSelector(SwarmventCalendar.NotOutstanding.selector, oldId));
+        cal.onResult(oldId, HASH, URI);
+        vm.expectRevert(abi.encodeWithSelector(SwarmventCalendar.NotOutstanding.selector, newId));
+        cal.onResult(newId, HASH, URI);
+        // A bad URI is not swallowed either once the door is delivered.
+        vm.expectRevert(abi.encodeWithSelector(SwarmventCalendar.NotOutstanding.selector, oldId));
+        cal.onResult(oldId, HASH, "");
+        vm.expectRevert(abi.encodeWithSelector(SwarmventCalendar.NotOutstanding.selector, oldId));
+        cal.onFailure(oldId, 2, "failed", 0, 0, "");
+        vm.stopPrank();
+        // The earlier request's result, completed by the Intake, is refused the same way.
+        assertFalse(_deliver(oldId, URI));
+        assertEq(abi.encode(_info(7)), delivered);
+        assertEq(_info(7).uri, "");
+        assertEq(_info(7).requestId, newId);
+        assertEq(vm.parseJsonString(_json(1), ".image"), "https://example.test/seven.png");
+    }
+
+    function test_setDoorMediaOnAFailedVideoDoorKeepsItsRulesAndARefusalLeavesItFailed() public {
+        _warpTo(6);
+        bytes32 id = _fill(6);
+        // Failed by a bad result URI.
+        assertTrue(_deliver(id, "bad uri"));
+        assertEq(_info(6).status, 2);
+        bytes memory before = abi.encode(_info(6));
+        string memory poster = "https://example.test/poster.png";
+        string memory film = "https://example.test/film.mp4";
+        vm.startPrank(owner);
+        vm.expectRevert(SwarmventCalendar.BadUri.selector);
+        cal.setDoorMedia(6, poster, "");
+        vm.expectRevert(SwarmventCalendar.BadUri.selector);
+        cal.setDoorMedia(6, "", film);
+        vm.expectRevert(SwarmventCalendar.BadUri.selector);
+        cal.setDoorMedia(6, "bad uri", film);
+        vm.stopPrank();
+        vm.prank(_u(0));
+        vm.expectRevert(abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, _u(0)));
+        cal.setDoorMedia(6, poster, film);
+        assertEq(abi.encode(_info(6)), before, "a refused setting leaves the door FAILED");
+        assertTrue(cal.canRetry(6));
+        // Long after the door's day.
+        vm.warp(START + 40 * D);
+        vm.expectEmit(address(cal));
+        emit DoorMediaSet(6, poster, film);
+        vm.expectEmit(address(cal));
+        emit BatchMetadataUpdate(1, 5);
+        vm.prank(owner);
+        cal.setDoorMedia(6, poster, film);
+        assertEq(_info(6).status, 3);
+        assertEq(_info(6).deliveredAt, START + 40 * D);
+        assertEq(_info(6).failureReason, bytes32("bad result uri"));
+        string memory json = _json(2);
+        assertEq(vm.parseJsonString(json, ".image"), poster);
+        assertEq(vm.parseJsonString(json, ".animation_url"), film);
+        // The day is over: delivery by media does not reopen take.
+        vm.prank(_u(30));
+        vm.expectRevert(abi.encodeWithSelector(SwarmventCalendar.TakeClosed.selector, 6));
+        cal.take(6);
+    }
+
+    function test_setDoorMediaOnADeliveredDoorLeavesDeliveredAt() public {
+        _warpTo(9);
+        assertTrue(_deliver(_fill(9), URI));
+        bytes memory delivered = abi.encode(_info(9));
+        vm.warp(block.timestamp + 5 hours);
+        vm.prank(owner);
+        cal.setDoorMedia(9, "https://example.test/nine.png", "");
+        assertEq(abi.encode(_info(9)), delivered);
+    }
+
+    // ---------------------------------------------------------------- canRetry and the Intake's record
+
+    function _completed(bytes32 id) internal view returns (bool completed) {
+        (,,, completed) = intake.requests(id);
+    }
+
+    function test_intakeGetterHasIntakeV2Layout() public {
+        assertEq(intake.requests.selector, IIntakeRequests.requests.selector);
+        assertEq(IIntakeRequests.requests.selector, bytes4(keccak256("requests(bytes32)")));
+        _warpTo(10);
+        bytes32 id = _fill(10);
+        (bool ok, bytes memory returned) = address(intake).staticcall(abi.encodeCall(IIntakeRequests.requests, (id)));
+        assertTrue(ok);
+        assertEq(returned, abi.encode(address(cal), address(cal), SwarmventCalendar.onResult.selector, false));
+        assertEq(intake.failureSelectorOf(id), SwarmventCalendar.onFailure.selector);
+    }
+
+    function test_canRetryWaits48HoursWhileTheIntakeHasNotCompleted() public {
+        _warpTo(10);
+        bytes32 id = _fill(10);
+        uint256 at = block.timestamp;
+        assertFalse(_completed(id));
+        assertFalse(cal.canRetry(10));
+        vm.warp(at + 24 hours);
+        assertFalse(cal.canRetry(10), "one day is no longer enough");
+        vm.warp(at + 48 hours - 1);
+        assertFalse(cal.canRetry(10));
+        _fund(_u(7), 2 * T);
+        vm.prank(_u(7));
+        vm.expectRevert(abi.encodeWithSelector(SwarmventCalendar.NotRetryable.selector, 10));
+        cal.retry(10);
+        vm.warp(at + 48 hours);
+        assertFalse(_completed(id), "the Intake still has not completed it");
+        assertTrue(cal.canRetry(10));
+        // The clock alone decides now: the Intake's record is not needed.
+        vm.mockCallRevert(address(intake), abi.encodeWithSelector(IIntakeRequests.requests.selector), "no getter");
+        assertTrue(cal.canRetry(10));
+        vm.clearMockedCalls();
+        vm.prank(_u(7));
+        bytes32 id2 = cal.retry(10);
+        // The 48 hours count from the newest request.
+        assertFalse(_completed(id2));
+        assertFalse(cal.canRetry(10));
+        vm.warp(at + 96 hours - 1);
+        assertFalse(cal.canRetry(10));
+        vm.warp(at + 96 hours);
+        assertTrue(cal.canRetry(10));
+        assertEq(_info(10).status, 1);
+    }
+
+    /// The Intake marks the request completed, then its one callback attempt runs out of gas: the
+    /// door stays ORDERED and would have waited for the timeout.
+    function test_canRetryAtOnceWhenTheResultCallbackRanOutOfGas() public {
+        _warpTo(10);
+        bytes32 id = _fill(10);
+        bytes memory before = abi.encode(_info(10));
+        assertFalse(cal.canRetry(10));
+        string memory worst = _repeat("~", 128);
+        intake.setCallbackGas(40_000);
+        vm.prank(writer);
+        assertFalse(intake.complete(id, 0, HASH, worst, abi.encode(id, HASH, worst)), "the callback must run out");
+        intake.setCallbackGas(200_000);
+        assertTrue(_completed(id));
+        assertEq(abi.encode(_info(10)), before, "the door is unchanged");
+        assertEq(_info(10).status, 1);
+        assertTrue(cal.canRetry(10), "retryable in the same block");
+        // The Intake completes a request once, so that result cannot be sent again.
+        vm.prank(writer);
+        vm.expectRevert(abi.encodeWithSelector(SwarmIntake.NotPending.selector, id));
+        intake.complete(id, 0, HASH, URI, abi.encode(id, HASH, URI));
+
+        _fund(_u(7), T);
+        vm.prank(_u(7));
+        bytes32 next = cal.retry(10);
+        assertEq(string(intake.lastBody()), _image("10", "candle sleigh cocoa mittens star"));
+        assertEq(_info(10).orders, 2);
+        assertEq(_info(10).requestId, next);
+        assertFalse(cal.canRetry(10), "the new request is not completed");
+        assertTrue(_deliver(next, URI));
+        assertEq(_info(10).status, 3);
+        assertEq(_info(10).requestId, next);
+        assertFalse(cal.canRetry(10));
+    }
+
+    /// A failure completed without failure arguments: the callback cannot be decoded and reverts.
+    function test_canRetryAtOnceWhenAFailureWasCompletedWithoutArguments() public {
+        _warpTo(10);
+        bytes32 id = _fill(10);
+        bytes memory before = abi.encode(_info(10));
+        vm.recordLogs();
+        vm.prank(writer);
+        assertFalse(intake.complete(id, 2, bytes32(0), "", ""));
+        Vm.Log[] memory logs = vm.getRecordedLogs();
+        assertEq(logs.length, 1, "only the Intake's Completed event");
+        assertEq(logs[0].emitter, address(intake));
+        assertTrue(_completed(id));
+        assertEq(abi.encode(_info(10)), before, "the door is unchanged");
+        assertEq(_info(10).status, 1);
+        assertEq(_info(10).failureStatus, 0);
+        assertTrue(cal.canRetry(10), "retryable in the same block");
+
+        _fund(_u(7), T);
+        vm.prank(_u(7));
+        bytes32 next = cal.retry(10);
+        assertEq(intake.lastBody(), cal.bodyOf(10));
+        assertEq(_info(10).requestedAt, block.timestamp);
+        assertFalse(cal.canRetry(10));
+        // The new request fails properly and the door is retryable as a FAILED one.
+        assertTrue(_failReq(next, 2, "blocked"));
+        assertEq(_info(10).status, 2);
+        assertTrue(cal.canRetry(10));
+    }
+
+    function test_canRetryReadsTheNewestRequestOnly() public {
+        (bytes32 oldId, bytes32 newId) = _retriedDoor(10);
+        vm.prank(writer);
+        assertFalse(intake.complete(oldId, 2, bytes32(0), "", ""));
+        assertTrue(_completed(oldId));
+        assertFalse(_completed(newId));
+        assertFalse(cal.canRetry(10), "an earlier request's completion does not count");
+        _fund(_u(7), T);
+        vm.prank(_u(7));
+        vm.expectRevert(abi.encodeWithSelector(SwarmventCalendar.NotRetryable.selector, 10));
+        cal.retry(10);
+        vm.prank(writer);
+        assertFalse(intake.complete(newId, 1, bytes32(0), "", ""));
+        assertTrue(cal.canRetry(10));
+        vm.prank(_u(7));
+        cal.retry(10);
+        assertEq(_info(10).orders, 3);
+        assertFalse(cal.canRetry(10));
+    }
+
+    function test_canRetryFalseForCollectingAndDeliveredDoors() public {
+        _warpTo(10);
+        // No request yet: nothing to ask the Intake, even long after.
+        vm.mockCallRevert(address(intake), abi.encodeWithSelector(IIntakeRequests.requests.selector), "not asked");
+        assertFalse(cal.canRetry(10));
+        _elf(_u(9), 10, "holly", MIN);
+        assertFalse(cal.canRetry(10));
+        assertFalse(cal.canRetry(1));
+        vm.clearMockedCalls();
+        _warpTo(11);
+        bytes32 id = _fill(11);
+        assertTrue(_deliver(id, URI));
+        assertTrue(_completed(id));
+        // Completed and long past RETRY_AFTER, but DELIVERED.
+        vm.warp(block.timestamp + 10 * D);
+        assertFalse(cal.canRetry(11));
+        assertFalse(cal.canRetry(10));
+        vm.expectRevert(abi.encodeWithSelector(SwarmventCalendar.NoSuchDoor.selector, 0));
+        cal.canRetry(0);
+        vm.expectRevert(abi.encodeWithSelector(SwarmventCalendar.NoSuchDoor.selector, 25));
+        cal.canRetry(25);
+    }
+
+    /// forge-config: default.fuzz.runs = 256
+    function testFuzz_canRetryRule(uint256 wait, uint8 answer) public {
+        wait = bound(wait, 0, 4 * D);
+        answer = uint8(bound(answer, 0, 4));
+        _warpTo(10);
+        bytes32 id = _fill(10);
+        uint256 at = block.timestamp;
+        bool want;
+        if (answer == 1) {
+            assertTrue(_failReq(id, 2, "failed"));
+            want = true; // FAILED
+        } else if (answer == 2) {
+            assertTrue(_deliver(id, URI));
+            want = false; // DELIVERED
+        } else if (answer == 3) {
+            vm.prank(writer);
+            assertFalse(intake.complete(id, 2, bytes32(0), "", ""));
+            want = true; // ORDERED, completed
+        } else if (answer == 4) {
+            intake.setCallbackGas(30_000);
+            assertFalse(_deliver(id, URI));
+            want = true; // ORDERED, completed
+        }
+        vm.warp(at + wait);
+        if (answer == 0) want = wait >= 172800; // ORDERED, not completed
+        assertEq(cal.canRetry(10), want);
+        _fund(_u(7), T);
+        vm.prank(_u(7));
+        if (!want) vm.expectRevert(abi.encodeWithSelector(SwarmventCalendar.NotRetryable.selector, 10));
+        cal.retry(10);
+    }
+
+    // ---------------------------------------------------------------- the request doorInfo names
+
+    function test_doorInfoRequestIdNamesTheRequestThatDelivered() public {
+        _warpTo(10);
+        bytes32 first = _fill(10);
+        _fund(_u(7), 2 * T);
+        vm.warp(block.timestamp + 2 * D);
+        vm.prank(_u(7));
+        bytes32 second = cal.retry(10);
+        assertEq(_info(10).requestId, second);
+        vm.warp(block.timestamp + 2 * D);
+        vm.prank(_u(7));
+        bytes32 third = cal.retry(10);
+        assertEq(_info(10).requestId, third);
+        // An earlier failure and an earlier bad result leave the newest request named.
+        assertFalse(_failReq(first, 2, "failed"));
+        assertEq(_info(10).requestId, third);
+        vm.prank(address(intake));
+        cal.onResult(second, HASH, "bad uri");
+        assertEq(_info(10).requestId, third);
+        assertEq(_info(10).status, 1);
+        // The middle request delivers: doorInfo names it, as DoorDelivered does.
+        vm.expectEmit(address(cal));
+        emit DoorDelivered(10, second, HASH, URI);
+        vm.prank(address(intake));
+        cal.onResult(second, HASH, URI);
+        assertEq(_info(10).requestId, second);
+        assertEq(cal.doorOfRequest(first), 10);
+        assertEq(cal.doorOfRequest(third), 10);
+        assertFalse(_deliver(third, "ipfs://later/result.json"));
+        assertEq(_info(10).requestId, second);
+        assertEq(_info(10).orders, 3);
+    }
+
+    function test_doorInfoRequestIdStaysTheNewestWhenItDelivers() public {
+        (, bytes32 newId) = _retriedDoor(10);
+        assertTrue(_deliver(newId, URI));
+        assertEq(_info(10).requestId, newId);
+    }
+
+    // ---------------------------------------------------------------- a wallet's gas, new paths
+
+    /// `retry` now reads the Intake's record before it orders: the same at a wallet's gas.
+    function test_walletGas_retryAfterASilentCompletion() public {
+        _warpTo(14);
+        bytes32 id = _fill(14);
+        vm.prank(writer);
+        assertFalse(intake.complete(id, 2, bytes32(0), "", ""));
+        _fund(_u(7), T);
+        assertSameAtWalletGas(_u(7), address(cal), abi.encodeCall(SwarmventCalendar.retry, (14)));
+    }
+
+    function test_walletGas_reopenDoorAndMediaOnAFailedDoor() public {
+        _warpTo(14);
+        assertTrue(_deliver(_fill(14), URI));
+        assertSameAtWalletGas(owner, address(cal), abi.encodeCall(SwarmventCalendar.reopenDoor, (14)));
+        vm.prank(owner);
+        cal.reopenDoor(14);
+        assertSameAtWalletGas(
+            owner, address(cal), abi.encodeCall(SwarmventCalendar.setDoorMedia, (14, _repeat("~", 128), ""))
+        );
+    }
+
     // ---------------------------------------------------------------- helpers
 
     function _repeat(string memory s, uint256 n) internal pure returns (string memory out) {
@@ -2271,12 +3071,15 @@ contract SwarmHandler is Test {
     uint256 internal constant START = 1796083200;
     uint256 internal constant T = 5e17;
     uint256 internal constant MIN = 1e17;
+    /// @dev The handler's own copy of the rule: 48 hours.
+    uint256 internal constant RETRY_AFTER = 172800;
     bytes32 internal constant ACTION = 0x6a6f622e6f70656e406a6f622d31000000000000000000000000000000000000;
 
     SwarmventCalendar public cal;
     SwarmIMD public imd;
     SwarmIntake public intake;
     address public writer;
+    address public owner;
     address[6] internal actors;
 
     uint256 public ghostIn;
@@ -2287,16 +3090,21 @@ contract SwarmHandler is Test {
     string public brokenWhy;
     mapping(uint256 => uint256) public firstPrice;
     mapping(uint256 => uint256) public reclaimedSum;
+    /// @dev True while the door must be DELIVERED: set by a delivery, cleared only by reopenDoor.
     mapping(uint256 => bool) public wasDelivered;
     mapping(uint256 => bool) public wasOrdered;
-    bytes32[] internal staleIds;
+    mapping(uint256 => bool) public mediaSet;
+    mapping(uint256 => bool) public wasReopened;
+    /// @dev Every request the calendar made, newest or not.
+    bytes32[] internal ids;
     uint256 public calls;
 
-    constructor(SwarmventCalendar cal_, SwarmIMD imd_, SwarmIntake intake_, address writer_) {
+    constructor(SwarmventCalendar cal_, SwarmIMD imd_, SwarmIntake intake_, address writer_, address owner_) {
         cal = cal_;
         imd = imd_;
         intake = intake_;
         writer = writer_;
+        owner = owner_;
         for (uint256 i; i < 6; ++i) {
             actors[i] = address(uint160(uint256(keccak256(abi.encode("inv actor", i)))));
             vm.prank(actors[i]);
@@ -2311,6 +3119,19 @@ contract SwarmHandler is Test {
 
     function _actor(uint256 s) internal view returns (address) {
         return actors[s % actors.length];
+    }
+
+    function _completed(bytes32 id) internal view returns (bool completed) {
+        (,,, completed) = intake.requests(id);
+    }
+
+    /// @notice The retry rule, from the door's record and the Intake's: FAILED, or ORDERED and either
+    /// the newest request completed or 48 hours since it was made.
+    function retryRule(uint256 day) public view returns (bool) {
+        SwarmventCalendar.Door memory d = cal.doorInfo(day);
+        if (d.status == 2) return true;
+        if (d.status != 1) return false;
+        return _completed(d.requestId) || block.timestamp >= uint256(d.requestedAt) + RETRY_AFTER;
     }
 
     struct ElfCase {
@@ -2364,6 +3185,7 @@ contract SwarmHandler is Test {
                 wasOrdered[c.day] = true;
                 ghostOut += c.price;
                 ghostToTreasury += c.price;
+                ids.push(cal.doorInfo(c.day).requestId);
             }
         } catch {
             if (c.valid) _flag("a valid elf reverted");
@@ -2374,7 +3196,8 @@ contract SwarmHandler is Test {
 
     function warp(uint256 secs) external {
         calls++;
-        secs = bound(secs, 1, 10 hours);
+        // Up to 20 hours a step, so the 48 hour timeout is reached about as often as one day was at 10.
+        secs = bound(secs, 1, 20 hours);
         vm.warp(block.timestamp + secs);
     }
 
@@ -2385,35 +3208,50 @@ contract SwarmHandler is Test {
         intake.setPrice(ACTION, address(imd), p);
     }
 
+    /// @notice The Intake completes an ORDERED door's newest request: a failure, a result, or a
+    /// failure without arguments, whose callback reverts and leaves the door ORDERED.
     function complete(uint256 daySeed, uint256 kind) external {
         calls++;
         uint256 day = bound(daySeed, 1, 24);
         SwarmventCalendar.Door memory d = cal.doorInfo(day);
         if (d.status != 1) return;
         bytes32 id = d.requestId;
+        // Completed without an answer before: the Intake completes a request once.
+        if (_completed(id)) return;
         vm.prank(writer);
         bool delivered;
-        if (kind % 3 == 0) {
+        if (kind % 4 == 0) {
             delivered = intake.complete(
                 id, 1, bytes32(0), "", abi.encode(id, uint8(1), bytes32("refused"), uint16(0), uint16(0), "")
             );
             if (!delivered || cal.doorInfo(day).status != 2) _flag("failure not recorded");
+        } else if (kind % 4 == 3) {
+            delivered = intake.complete(id, 2, bytes32(0), "", "");
+            if (delivered || keccak256(abi.encode(cal.doorInfo(day))) != keccak256(abi.encode(d))) {
+                _flag("a failure without arguments changed the door");
+            }
+            if (!cal.canRetry(day)) _flag("a completed request left an ordered door waiting");
         } else {
             string memory uri = "ipfs://bafyresult/result.json";
             delivered = intake.complete(id, 0, keccak256(bytes(uri)), uri, abi.encode(id, keccak256(bytes(uri)), uri));
             if (!delivered || cal.doorInfo(day).status != 3) _flag("result not recorded");
+            if (cal.doorInfo(day).requestId != id) _flag("requestId does not name the delivering request");
             wasDelivered[day] = true;
         }
     }
 
+    /// @notice An answer for any request the Intake has not completed, newest or earlier, whatever
+    /// its door's state. A result delivers an ORDERED or FAILED door and names its request; a
+    /// failure is accepted only for the newest request of an ORDERED door.
     function staleAnswer(uint256 idx, bool asResult) external {
         calls++;
-        if (staleIds.length == 0) return;
-        bytes32 id = staleIds[idx % staleIds.length];
-        (,,,, bool pending) = intake.requests(id);
-        if (!pending) return;
+        if (ids.length == 0) return;
+        bytes32 id = ids[idx % ids.length];
+        if (_completed(id)) return;
         uint256 day = cal.doorOfRequest(id);
-        uint8 before = cal.doorInfo(day).status;
+        SwarmventCalendar.Door memory d = cal.doorInfo(day);
+        uint8 before = d.status;
+        bool accepted = asResult ? (before == 1 || before == 2) : (before == 1 && d.requestId == id);
         vm.prank(writer);
         bool delivered = asResult
             ? intake.complete(
@@ -2422,30 +3260,90 @@ contract SwarmHandler is Test {
             : intake.complete(
                 id, 2, bytes32(0), "", abi.encode(id, uint8(2), bytes32("failed"), uint16(0), uint16(0), "")
             );
-        bool shouldDeliver = asResult && (before == 1 || before == 2);
-        if (delivered != shouldDeliver) _flag("late result acceptance differs from the door's state");
-        if (cal.doorInfo(day).status != (shouldDeliver ? 3 : before)) _flag("late callback set the wrong state");
-        if (shouldDeliver) wasDelivered[day] = true;
+        if (delivered != accepted) _flag("callback acceptance differs from the door's state");
+        SwarmventCalendar.Door memory n = cal.doorInfo(day);
+        if (n.status != (accepted ? (asResult ? 3 : 2) : before)) _flag("a callback set the wrong state");
+        if (accepted && asResult) {
+            wasDelivered[day] = true;
+            if (n.requestId != id) _flag("requestId does not name the delivering request");
+        } else if (n.requestId != d.requestId) {
+            _flag("requestId moved without an order or a delivery");
+        }
     }
 
     function retry(uint256 actorSeed, uint256 daySeed) external {
         calls++;
         uint256 day = bound(daySeed, 1, 24);
-        if (!cal.canRetry(day)) return;
+        bool expected = retryRule(day);
+        if (cal.canRetry(day) != expected) _flag("canRetry differs from the retry rule");
         uint256 price = intake.priceOf(ACTION, address(imd));
         if (price == 0) return;
         address a = _actor(actorSeed);
-        bytes32 old = cal.doorInfo(day).requestId;
         imd.mint(a, price);
         vm.prank(a);
-        try cal.retry(day) returns (bytes32) {
+        try cal.retry(day) returns (bytes32 id) {
+            if (!expected) _flag("a door outside the retry rule was retried");
             ghostIn += price;
             ghostOut += price;
             ghostToTreasury += price;
-            staleIds.push(old);
+            ids.push(id);
+            if (cal.doorInfo(day).requestId != id) _flag("a retry did not name its request");
+            if (cal.canRetry(day)) _flag("a fresh request is retryable");
         } catch {
-            _flag("a retryable door could not be retried");
+            if (expected) _flag("a retryable door could not be retried");
+            vm.prank(a);
+            imd.transfer(address(0xdead), price);
         }
+    }
+
+    /// @notice The owner reopens: allowed once per door, only while DELIVERED and without set media.
+    function reopen(uint256 daySeed) external {
+        calls++;
+        uint256 day = bound(daySeed, 1, 24);
+        SwarmventCalendar.Door memory d = cal.doorInfo(day);
+        bool expectOk = d.status == 3 && !mediaSet[day] && !wasReopened[day];
+        uint256 held = imd.balanceOf(address(cal));
+        vm.prank(owner);
+        try cal.reopenDoor(day) {
+            if (!expectOk) _flag("a door was reopened outside the rule");
+            wasReopened[day] = true;
+            wasDelivered[day] = false;
+            SwarmventCalendar.Door memory n = cal.doorInfo(day);
+            if (n.status != 2 || n.failureStatus != 2 || n.failureReason != bytes32("reopened") || !cal.canRetry(day)) {
+                _flag("a reopened door is not failed and retryable");
+            }
+            if (n.requestId != d.requestId || n.deliveredAt != d.deliveredAt || n.resultHash != d.resultHash) {
+                _flag("reopening changed the last result");
+            }
+        } catch {
+            if (expectOk) _flag("a delivered door could not be reopened");
+        }
+        if (imd.balanceOf(address(cal)) != held) _flag("reopening moved IMD");
+    }
+
+    /// @notice The owner sets media: once per door, on a DELIVERED or a FAILED door, which it delivers.
+    function setMedia(uint256 daySeed) external {
+        calls++;
+        uint256 day = bound(daySeed, 1, 24);
+        SwarmventCalendar.Door memory d = cal.doorInfo(day);
+        bool expectOk = (d.status == 3 || d.status == 2) && !mediaSet[day];
+        uint256 held = imd.balanceOf(address(cal));
+        string memory animation = (day == 6 || day == 24) ? "https://example.test/film.mp4" : "";
+        vm.prank(owner);
+        try cal.setDoorMedia(day, "https://example.test/picture.png", animation) {
+            if (!expectOk) _flag("media was set outside the rule");
+            mediaSet[day] = true;
+            wasDelivered[day] = true;
+            SwarmventCalendar.Door memory n = cal.doorInfo(day);
+            if (n.status != 3 || cal.canRetry(day)) _flag("media did not leave the door delivered");
+            if (n.deliveredAt != (d.status == 2 ? block.timestamp : d.deliveredAt)) {
+                _flag("media set the wrong deliveredAt");
+            }
+            if (n.requestId != d.requestId || n.resultHash != d.resultHash) _flag("media changed the result record");
+        } catch {
+            if (expectOk) _flag("media refused inside the rule");
+        }
+        if (imd.balanceOf(address(cal)) != held) _flag("setting media moved IMD");
     }
 
     function take(uint256 actorSeed, uint256 daySeed) external {
@@ -2489,7 +3387,7 @@ contract SwarmventCalendarInvariantTest is SwarmBase {
     function setUp() public override {
         super.setUp();
         vm.warp(START - 6 hours);
-        handler = new SwarmHandler(cal, imd, intake, writer);
+        handler = new SwarmHandler(cal, imd, intake, writer, owner);
         targetContract(address(handler));
     }
 
@@ -2531,8 +3429,12 @@ contract SwarmventCalendarInvariantTest is SwarmBase {
             assertLe(d.wordCount, 5);
             assertEq(d.status == 0, d.orders == 0);
             assertEq(d.raised == T, d.orders > 0);
-            if (handler.wasDelivered(day)) assertEq(d.status, 3, "a delivered door reopened");
+            // Only reopenDoor, once per door and never after its media was set, takes a door out of DELIVERED.
+            if (handler.wasDelivered(day)) assertEq(d.status, 3, "a delivered door left DELIVERED without reopenDoor");
+            if (handler.mediaSet(day)) assertEq(d.status, 3, "a door with set media is not delivered");
+            assertEq(cal.reopened(day), handler.wasReopened(day));
             if (d.orders > 0) assertEq(cal.doorOfRequest(d.requestId), day);
+            assertEq(cal.canRetry(day), handler.retryRule(day), "canRetry differs from the retry rule");
         }
     }
 }
