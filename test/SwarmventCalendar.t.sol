@@ -1817,8 +1817,8 @@ contract SwarmventCalendarTest is SwarmBase, SwarmWalletGas {
         cal.setDoorMedia(5, "https://example.test/print.png", "");
         assertEq(_info(5).status, 3);
         assertEq(_info(5).deliveredAt, block.timestamp);
-        // ORDERED again after a retry, and ORDERED with a request the Intake completed without an
-        // answer: both still refused.
+        // A fresh retry is refused, but once the Intake completes it without an answer, media
+        // delivers the ORDERED door immediately.
         _warpTo(7);
         id = _fill(7);
         assertTrue(_failReq(id, 2, "failed"));
@@ -1829,7 +1829,11 @@ contract SwarmventCalendarTest is SwarmBase, SwarmWalletGas {
         vm.prank(writer);
         assertFalse(intake.complete(id, 2, bytes32(0), "", ""));
         assertTrue(cal.canRetry(7));
-        _expectMediaNotDelivered(7);
+        vm.prank(owner);
+        cal.setDoorMedia(7, "https://example.test/print.png", "");
+        assertEq(_info(7).status, 3);
+        assertEq(_info(7).deliveredAt, block.timestamp);
+        assertFalse(cal.canRetry(7));
         // An unfunded door after its day, shown as "closed", is still COLLECTING.
         _warpTo(8);
         _elf(_u(0), 8, "snow", MIN);
@@ -2983,6 +2987,536 @@ contract SwarmventCalendarTest is SwarmBase, SwarmWalletGas {
         );
     }
 
+    // ---------------------------------------------------------------- media on a retryable ORDERED door
+
+    function _assertOrderedMediaDelivery(uint256 day, uint256 firstToken, uint256 lastToken) internal {
+        SwarmventCalendar.Door memory want = _info(day);
+        assertEq(want.status, 1);
+        assertTrue(cal.canRetry(day));
+        bytes memory body = cal.bodyOf(day);
+        uint256 held = imd.balanceOf(address(cal));
+        uint256 spent = imd.balanceOf(treasury);
+        uint256 ownerBalance = imd.balanceOf(owner);
+        uint256 requests = intake.requestCount();
+        string memory picture = "https://example.test/owner-print.png";
+        string memory animation = day == 6 || day == 24 ? "https://example.test/owner-video.mp4" : "";
+
+        vm.recordLogs();
+        vm.prank(owner);
+        cal.setDoorMedia(day, picture, animation);
+        Vm.Log[] memory logs = vm.getRecordedLogs();
+        assertEq(logs.length, 2, "only DoorMediaSet and the metadata update; no token transfers");
+        assertEq(logs[0].emitter, address(cal));
+        assertEq(logs[0].topics.length, 2);
+        assertEq(logs[0].topics[0], keccak256("DoorMediaSet(uint256,string,string)"));
+        assertEq(logs[0].topics[1], bytes32(day));
+        assertEq(logs[0].data, abi.encode(picture, animation));
+        assertEq(logs[1].emitter, address(cal));
+        assertEq(logs[1].topics[0], keccak256("BatchMetadataUpdate(uint256,uint256)"));
+        assertEq(logs[1].data, abi.encode(firstToken, lastToken));
+
+        want.status = 3;
+        want.deliveredAt = uint40(block.timestamp);
+        assertEq(abi.encode(_info(day)), abi.encode(want), "only status and deliveredAt change");
+        assertEq(cal.bodyOf(day), body);
+        assertFalse(cal.canRetry(day));
+        assertEq(imd.balanceOf(address(cal)), held);
+        assertEq(imd.balanceOf(treasury), spent);
+        assertEq(imd.balanceOf(owner), ownerBalance);
+        assertEq(imd.balanceOf(address(intake)), 0);
+        assertEq(imd.allowance(address(cal), address(intake)), 0);
+        assertEq(intake.requestCount(), requests);
+        for (uint256 token = firstToken; token <= lastToken; ++token) {
+            string memory json = _json(token);
+            assertEq(vm.parseJsonString(json, ".image"), picture);
+            assertEq(vm.parseJsonString(json, ".attributes[2].value"), "delivered");
+            if (bytes(animation).length != 0) assertEq(vm.parseJsonString(json, ".animation_url"), animation);
+            else assertFalse(vm.keyExistsJson(json, ".animation_url"));
+        }
+
+        vm.startPrank(address(intake));
+        vm.expectRevert(abi.encodeWithSelector(SwarmventCalendar.NotOutstanding.selector, want.requestId));
+        cal.onResult(want.requestId, HASH, URI);
+        vm.expectRevert(abi.encodeWithSelector(SwarmventCalendar.NotOutstanding.selector, want.requestId));
+        cal.onFailure(want.requestId, 2, "blocked", 0, 0, "");
+        vm.stopPrank();
+        vm.startPrank(owner);
+        vm.expectRevert(SwarmventCalendar.BadUri.selector);
+        cal.setDoorMedia(day, picture, animation);
+        vm.expectRevert(abi.encodeWithSelector(SwarmventCalendar.NotRetryable.selector, day));
+        cal.reopenDoor(day);
+        vm.expectRevert(abi.encodeWithSelector(SwarmventCalendar.NotRetryable.selector, day));
+        cal.skipWord(day, 1);
+        vm.stopPrank();
+        vm.expectRevert(abi.encodeWithSelector(SwarmventCalendar.NotRetryable.selector, day));
+        cal.retry(day);
+        assertEq(abi.encode(_info(day)), abi.encode(want));
+    }
+
+    function test_setDoorMediaDeliversOrderedAfterFailureWithoutArguments() public {
+        intake.setPrice(ACTION, address(imd), 3e17);
+        _warpTo(5);
+        bytes32 id = _fill(5);
+        vm.prank(writer);
+        assertFalse(intake.complete(id, 2, bytes32(0), "", ""));
+        assertTrue(_completed(id));
+        assertEq(block.timestamp, _info(5).requestedAt, "no timeout has elapsed");
+        _assertOrderedMediaDelivery(5, 1, 5);
+        assertEq(imd.balanceOf(address(cal)), 2e17, "the reserve stays");
+        vm.prank(_u(30));
+        assertEq(cal.take(5), 6);
+        assertEq(vm.parseJsonString(_json(6), ".image"), "https://example.test/owner-print.png");
+    }
+
+    function test_setDoorMediaDeliversOrderedAfterResultCallbackOutOfGas() public {
+        _warpTo(6);
+        bytes32 id = _fill(6);
+        bytes memory before = abi.encode(_info(6));
+        intake.setCallbackGas(40_000);
+        assertFalse(_deliver(id, _repeat("~", 128)));
+        intake.setCallbackGas(200_000);
+        assertTrue(_completed(id));
+        assertEq(abi.encode(_info(6)), before);
+        vm.prank(owner);
+        cal.lockPrompts();
+        _assertOrderedMediaDelivery(6, 1, 5);
+    }
+
+    function test_setDoorMediaDeliversAt48HoursAndRejectsAllLateRequests() public {
+        (bytes32 oldId, bytes32 newId) = _retriedDoor(10);
+        uint256 requestedAt = _info(10).requestedAt;
+        vm.warp(requestedAt + 48 hours - 1);
+        _expectMediaNotDelivered(10);
+        vm.warp(requestedAt + 48 hours);
+        assertFalse(_completed(oldId));
+        assertFalse(_completed(newId));
+        // Once the timeout expires, neither recovery operation needs the Intake getter.
+        vm.mockCallRevert(address(intake), abi.encodeWithSelector(IIntakeRequests.requests.selector), "no getter");
+        _assertOrderedMediaDelivery(10, 1, 5);
+        vm.clearMockedCalls();
+        bytes memory delivered = abi.encode(_info(10));
+        vm.prank(address(intake));
+        vm.expectRevert(abi.encodeWithSelector(SwarmventCalendar.NotOutstanding.selector, oldId));
+        cal.onResult(oldId, HASH, URI);
+        assertFalse(_deliver(oldId, URI));
+        assertFalse(_deliver(newId, URI));
+        _coldCallback(
+            abi.encodeCall(SwarmventCalendar.onResult, (newId, HASH, _repeat("~", 128))),
+            false,
+            "result after media delivered an ORDERED door"
+        );
+        vm.expectRevert(abi.encodeWithSelector(SwarmventCalendar.TakeClosed.selector, 10));
+        cal.take(10);
+        assertEq(abi.encode(_info(10)), delivered);
+    }
+
+    function test_setDoorMediaRefusedBeforeTimeoutAndAfterRetryOfFailedDoor() public {
+        _warpTo(5);
+        bytes32 id = _fill(5);
+        uint256 requestedAt = _info(5).requestedAt;
+        _expectMediaNotDelivered(5);
+        vm.warp(requestedAt + 24 hours);
+        _expectMediaNotDelivered(5);
+        vm.warp(requestedAt + 48 hours - 1);
+        _expectMediaNotDelivered(5);
+        assertFalse(_completed(id));
+        assertTrue(_failReq(id, 2, "blocked"));
+        _fund(_u(7), T);
+        vm.prank(_u(7));
+        bytes32 next = cal.retry(5);
+        assertTrue(_completed(id));
+        assertFalse(_completed(next));
+        assertEq(_info(5).status, 1);
+        _expectMediaNotDelivered(5);
+        // The first request's timeout and completion do not apply to the fresh retry.
+        vm.warp(requestedAt + 48 hours);
+        _expectMediaNotDelivered(5);
+    }
+
+    function test_setDoorMediaAfterRetryOfReopenedDoorWaitsForNewestRequest() public {
+        _warpTo(6);
+        assertTrue(_deliver(_fill(6), URI));
+        vm.prank(_u(30));
+        assertEq(cal.take(6), 6);
+        vm.prank(owner);
+        cal.reopenDoor(6);
+        vm.warp(block.timestamp + 48 hours);
+        _fund(_u(7), T);
+        vm.prank(_u(7));
+        bytes32 next = cal.retry(6);
+        _expectMediaNotDelivered(6);
+        assertEq(_info(6).uri, URI);
+        assertEq(_info(6).resultHash, HASH);
+        assertEq(_info(6).failureReason, bytes32("reopened"));
+        vm.prank(writer);
+        assertFalse(intake.complete(next, 2, bytes32(0), "", ""));
+        _assertOrderedMediaDelivery(6, 1, 6);
+    }
+
+    function test_setDoorMediaOnRetryableOrderedDoorKeepsUriRules() public {
+        uint256[3] memory doorDays = [uint256(5), 6, 24];
+        for (uint256 i; i < doorDays.length; ++i) {
+            uint256 day = doorDays[i];
+            _warpTo(day);
+            bytes32 id = _fill(day);
+            vm.prank(writer);
+            assertFalse(intake.complete(id, 1, bytes32(0), "", ""));
+            bytes memory before = abi.encode(_info(day));
+            string memory animation = day == 5 ? "" : URI;
+            vm.startPrank(owner);
+            vm.expectRevert(SwarmventCalendar.BadUri.selector);
+            cal.setDoorMedia(day, "", animation);
+            vm.expectRevert(SwarmventCalendar.BadUri.selector);
+            cal.setDoorMedia(day, "bad uri", animation);
+            vm.expectRevert(SwarmventCalendar.BadUri.selector);
+            cal.setDoorMedia(day, _repeat("x", 129), animation);
+            vm.expectRevert(SwarmventCalendar.BadUri.selector);
+            cal.setDoorMedia(day, URI, day == 5 ? URI : "");
+            vm.stopPrank();
+            assertEq(abi.encode(_info(day)), before);
+            assertTrue(cal.canRetry(day));
+            _assertOrderedMediaDelivery(day, i * 5 + 1, i * 5 + 5);
+        }
+    }
+
+    // ---------------------------------------------------------------- skipping paid words in later orders
+
+    function _expectSkipNotRetryable(uint256 day) internal {
+        bytes memory before = abi.encode(_info(day));
+        uint8 skipped = cal.skippedWords(day);
+        vm.prank(owner);
+        vm.expectRevert(abi.encodeWithSelector(SwarmventCalendar.NotRetryable.selector, day));
+        cal.skipWord(day, 1);
+        assertEq(abi.encode(_info(day)), before);
+        assertEq(cal.skippedWords(day), skipped);
+    }
+
+    function _expectBadSlot(uint256 day, uint8 slot) internal {
+        uint8 skipped = cal.skippedWords(day);
+        vm.prank(owner);
+        vm.expectRevert(abi.encodeWithSelector(SwarmventCalendar.BadSlot.selector, slot));
+        cal.skipWord(day, slot);
+        assertEq(cal.skippedWords(day), skipped);
+    }
+
+    function test_skipWordOnlyCurrentOwner() public {
+        _warpTo(5);
+        assertTrue(_failReq(_fill(5), 1, "body_refused"));
+        address[3] memory strangers = [_u(0), writer, address(intake)];
+        for (uint256 i; i < strangers.length; ++i) {
+            vm.prank(strangers[i]);
+            vm.expectRevert(abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, strangers[i]));
+            cal.skipWord(5, 1);
+        }
+        vm.prank(owner);
+        cal.transferOwnership(_u(7));
+        vm.prank(_u(7));
+        vm.expectRevert(abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, _u(7)));
+        cal.skipWord(5, 1);
+        vm.prank(_u(7));
+        cal.acceptOwnership();
+        vm.prank(owner);
+        vm.expectRevert(abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, owner));
+        cal.skipWord(5, 1);
+        assertEq(cal.skippedWords(5), 0);
+        vm.prank(_u(7));
+        cal.skipWord(5, 1);
+        assertEq(cal.skippedWords(5), 1);
+    }
+
+    function test_skipWordRejectsInvalidDaysAndNonRetryableDoors() public {
+        uint256[3] memory invalid = [uint256(0), 25, type(uint256).max];
+        for (uint256 i; i < invalid.length; ++i) {
+            vm.prank(owner);
+            vm.expectRevert(abi.encodeWithSelector(SwarmventCalendar.NoSuchDoor.selector, invalid[i]));
+            cal.skipWord(invalid[i], 1);
+        }
+        _warpTo(5);
+        _expectSkipNotRetryable(5);
+        _elf(_u(0), 5, "snow", MIN);
+        _expectSkipNotRetryable(5);
+        _warpTo(6);
+        _expectSkipNotRetryable(5); // closed, but still COLLECTING
+        bytes32 id = _fill(6);
+        _expectSkipNotRetryable(6);
+        assertTrue(_failReq(id, 1, "body_refused"));
+        _fund(_u(7), T);
+        vm.prank(_u(7));
+        bytes32 next = cal.retry(6);
+        _expectSkipNotRetryable(6);
+        assertTrue(_deliver(next, URI));
+        vm.warp(block.timestamp + 48 hours);
+        _expectSkipNotRetryable(6);
+    }
+
+    function test_skipWordRejectsEmptyInvalidRepeatedAndLastSlots() public {
+        _warpTo(5);
+        _elf(_u(0), 5, "snow", MIN);
+        _elf(_u(1), 5, "star", T);
+        assertTrue(_failReq(_info(5).requestId, 1, "body_refused"));
+        uint8[5] memory bad = [uint8(0), 3, 5, 6, 255];
+        for (uint256 i; i < bad.length; ++i) {
+            _expectBadSlot(5, bad[i]);
+        }
+        vm.prank(owner);
+        cal.skipWord(5, 1);
+        assertEq(cal.skippedWords(5), 1);
+        _expectBadSlot(5, 1);
+        _expectBadSlot(5, 2);
+        assertEq(cal.bodyOf(5), bytes(_image("5", "star")));
+        _warpTo(7);
+        _elf(_u(0), 7, "candle", T);
+        assertTrue(_failReq(_info(7).requestId, 2, "blocked"));
+        _expectBadSlot(7, 1);
+        assertEq(cal.skippedWords(7), 0);
+    }
+
+    function test_skipWordChangesOnlyLaterBodiesAndKeepsEveryPaidWord() public {
+        intake.setPrice(ACTION, address(imd), 3e17);
+        _warpTo(6);
+        bytes32 id = _fill(6);
+        assertTrue(_failReq(id, 1, "body_refused"));
+        vm.prank(owner);
+        cal.lockPrompts();
+        bytes memory before = abi.encode(_info(6));
+        bytes memory otherBody = cal.bodyOf(7);
+        string memory svg = cal.svgOf(6);
+        string[5] memory metadata;
+        for (uint256 i; i < 5; ++i) {
+            metadata[i] = cal.tokenURI(i + 1);
+        }
+        uint8[3] memory slots = [uint8(1), 3, 5];
+        string[3] memory phrases = ["sleigh cocoa mittens star", "sleigh mittens star", "sleigh mittens"];
+        uint8[3] memory masks = [uint8(1), 5, 21];
+        for (uint256 i; i < slots.length; ++i) {
+            vm.recordLogs();
+            vm.prank(owner);
+            cal.skipWord(6, slots[i]);
+            Vm.Log[] memory logs = vm.getRecordedLogs();
+            assertEq(logs.length, 1, "only WordSkipped; metadata and balances do not change");
+            assertEq(logs[0].emitter, address(cal));
+            assertEq(logs[0].topics.length, 2);
+            assertEq(logs[0].topics[0], keccak256("WordSkipped(uint256,uint8)"));
+            assertEq(logs[0].topics[1], bytes32(uint256(6)));
+            assertEq(logs[0].data, abi.encode(slots[i]));
+            assertEq(cal.skippedWords(6), masks[i]);
+            assertEq(cal.bodyOf(6), bytes(_video6("6", phrases[i])));
+        }
+        assertEq(abi.encode(_info(6)), before);
+        assertEq(cal.svgOf(6), svg);
+        assertEq(cal.bodyOf(7), otherBody);
+        assertEq(cal.skippedWords(7), 0);
+        assertTrue(cal.canRetry(6));
+        for (uint256 i; i < 5; ++i) {
+            assertEq(cal.tokenURI(i + 1), metadata[i]);
+            assertEq(cal.paidBy(6, _u(i)), MIN);
+            assertEq(cal.ownerOf(i + 1), _u(i));
+            (uint256 day, uint256 slot) = cal.tokenDoor(i + 1);
+            assertEq(day, 6);
+            assertEq(slot, i + 1);
+        }
+        assertEq(imd.balanceOf(address(cal)), 2e17);
+        assertEq(imd.balanceOf(treasury), 3e17);
+        assertEq(imd.balanceOf(owner), 0);
+        assertEq(imd.balanceOf(address(intake)), 0);
+        assertEq(imd.allowance(address(cal), address(intake)), 0);
+        assertEq(intake.requestCount(), 1);
+        assertEq(intake.lastBody(), bytes(_video6("6", "candle sleigh cocoa mittens star")));
+
+        _fund(_u(7), 3e17);
+        vm.prank(_u(7));
+        bytes32 next = cal.retry(6);
+        assertEq(intake.lastBody(), bytes(_video6("6", "sleigh mittens")));
+        assertEq(cal.bodyOf(6), intake.lastBody());
+        assertEq(cal.skippedWords(6), 21);
+        _expectSkipNotRetryable(6);
+        assertTrue(_deliver(next, URI));
+        for (uint256 token = 1; token <= 5; ++token) {
+            string memory json = _json(token);
+            assertEq(vm.parseJsonString(json, ".attributes[1].value"), "candle sleigh cocoa mittens star");
+            assertEq(vm.parseJsonString(json, ".attributes[4].value"), _word(token - 1));
+        }
+        assertEq(cal.svgOf(6), svg);
+        assertEq(cal.skippedWords(6), 21);
+    }
+
+    function test_skipWordOnOrderedAfterEitherSilentCompletion() public {
+        for (uint256 i; i < 2; ++i) {
+            uint256 day = i == 0 ? 5 : 7;
+            _warpTo(day);
+            bytes32 id = _fill(day);
+            if (i == 0) {
+                vm.prank(writer);
+                assertFalse(intake.complete(id, 2, bytes32(0), "", ""));
+            } else {
+                intake.setCallbackGas(40_000);
+                assertFalse(_deliver(id, _repeat("~", 128)));
+                intake.setCallbackGas(200_000);
+            }
+            assertTrue(_completed(id));
+            bytes memory before = abi.encode(_info(day));
+            vm.prank(owner);
+            cal.skipWord(day, 3);
+            assertEq(abi.encode(_info(day)), before);
+            assertEq(_info(day).status, 1);
+            assertEq(cal.skippedWords(day), 4);
+            bytes memory body = bytes(_image(vm.toString(day), "candle sleigh mittens star"));
+            assertEq(cal.bodyOf(day), body);
+            _fund(_u(7), T);
+            vm.prank(_u(7));
+            cal.retry(day);
+            assertEq(intake.lastBody(), body);
+            _expectSkipNotRetryable(day);
+        }
+    }
+
+    function test_skipWordUsesNewestCompletionOnly() public {
+        (bytes32 oldId, bytes32 newId) = _retriedDoor(10);
+        vm.prank(writer);
+        assertFalse(intake.complete(oldId, 2, bytes32(0), "", ""));
+        _expectSkipNotRetryable(10);
+        _expectMediaNotDelivered(10);
+        vm.prank(writer);
+        assertFalse(intake.complete(newId, 2, bytes32(0), "", ""));
+        vm.prank(owner);
+        cal.skipWord(10, 5);
+        assertEq(cal.skippedWords(10), 16);
+        _assertOrderedMediaDelivery(10, 1, 5);
+        assertEq(cal.skippedWords(10), 16);
+    }
+
+    function test_skipWordAt48HoursKeepsLateResultsAndSurvivesReopening() public {
+        _warpTo(24);
+        bytes32 id = _fill(24);
+        uint256 requestedAt = _info(24).requestedAt;
+        vm.warp(requestedAt + 48 hours - 1);
+        _expectSkipNotRetryable(24);
+        vm.warp(requestedAt + 48 hours);
+        assertFalse(_completed(id));
+        vm.mockCallRevert(address(intake), abi.encodeWithSelector(IIntakeRequests.requests.selector), "no getter");
+        vm.prank(owner);
+        cal.skipWord(24, 5);
+        vm.clearMockedCalls();
+        assertEq(cal.bodyOf(24), bytes(_video24("24", "candle sleigh cocoa mittens")));
+        assertTrue(_deliver(id, URI), "skipping does not invalidate a paid request's late result");
+        _expectSkipNotRetryable(24);
+        vm.startPrank(owner);
+        cal.reopenDoor(24);
+        cal.lockPrompts();
+        cal.skipWord(24, 1);
+        vm.stopPrank();
+        assertEq(cal.skippedWords(24), 17);
+        assertEq(cal.bodyOf(24), bytes(_video24("24", "sleigh cocoa mittens")));
+        _fund(_u(7), T);
+        vm.prank(_u(7));
+        cal.retry(24);
+        _expectSkipNotRetryable(24);
+        assertEq(intake.lastBody(), bytes(_video24("24", "sleigh cocoa mittens")));
+        assertEq(cal.skippedWords(24), 17);
+    }
+
+    function test_skipWordSelectsTheSlotEvenWhenWordsRepeat() public {
+        _warpTo(5);
+        _elf(_u(0), 5, "snow", MIN);
+        _elf(_u(1), 5, "snow", MIN);
+        _elf(_u(2), 5, "star", T);
+        assertTrue(_failReq(_info(5).requestId, 1, "body_refused"));
+        vm.prank(owner);
+        cal.skipWord(5, 1);
+        assertEq(cal.bodyOf(5), bytes(_image("5", "snow star")));
+        vm.prank(owner);
+        cal.skipWord(5, 3);
+        assertEq(cal.bodyOf(5), bytes(_image("5", "snow")));
+        assertEq(cal.skippedWords(5), 5);
+        _expectBadSlot(5, 2);
+    }
+
+    function testFuzz_skipWordKeepsOneWordAndPreservesOrder(uint256 day, uint8 count, uint8 keep, uint8 start) public {
+        day = bound(day, 1, 24);
+        count = uint8(bound(count, 1, 5));
+        keep = uint8(bound(keep, 1, count));
+        start = uint8(bound(start, 1, count));
+        _warpTo(day);
+        for (uint256 i; i < count; ++i) {
+            _elf(_u(i), day, _word(i), i + 1 == count ? T : MIN);
+        }
+        assertTrue(_failReq(_info(day).requestId, 1, "body_refused"));
+        bytes memory before = abi.encode(_info(day));
+        bool[5] memory excluded;
+        for (uint256 i; i < count; ++i) {
+            uint8 slot = uint8((uint256(start) - 1 + i) % count + 1);
+            if (slot == keep) continue;
+            vm.prank(owner);
+            cal.skipWord(day, slot);
+            excluded[slot - 1] = true;
+            string memory phrase;
+            uint8 mask;
+            for (uint256 j; j < count; ++j) {
+                if (excluded[j]) mask += uint8(2 ** j);
+                else phrase = bytes(phrase).length == 0 ? _word(j) : string.concat(phrase, " ", _word(j));
+            }
+            string memory n = vm.toString(day);
+            bytes memory want =
+                bytes(day == 6 ? _video6(n, phrase) : day == 24 ? _video24(n, phrase) : _image(n, phrase));
+            assertEq(cal.bodyOf(day), want);
+            assertEq(cal.skippedWords(day), mask);
+            _expectBadSlot(day, slot);
+        }
+        _expectBadSlot(day, keep);
+        _expectBadSlot(day, 0);
+        _expectBadSlot(day, count + 1);
+        _expectBadSlot(day, type(uint8).max);
+        assertEq(abi.encode(_info(day)), before);
+        _fund(_u(7), T);
+        vm.prank(_u(7));
+        cal.retry(day);
+        string memory remaining = _word(keep - 1);
+        string memory number = vm.toString(day);
+        assertEq(
+            intake.lastBody(),
+            bytes(
+                day == 6
+                    ? _video6(number, remaining)
+                    : day == 24 ? _video24(number, remaining) : _image(number, remaining)
+            )
+        );
+    }
+
+    function test_coldResultGasWithSkippedWordsOnEveryAcceptingPath() public {
+        for (uint256 i; i < 4; ++i) {
+            uint256 day = 1 + i * 3;
+            (bytes32 oldId, bytes32 newId) = _retriedDoor(day);
+            if (i >= 2) assertTrue(_failReq(newId, 2, "blocked"));
+            else vm.warp(block.timestamp + 48 hours);
+            vm.prank(owner);
+            cal.skipWord(day, 1);
+            bytes32 id = i % 2 == 0 ? newId : oldId;
+            _coldCallback(
+                abi.encodeCall(SwarmventCalendar.onResult, (id, HASH, _repeat("~", 128))),
+                true,
+                "result with skipped words"
+            );
+            assertEq(_info(day).status, 3);
+            assertEq(_info(day).requestId, id);
+            assertEq(cal.skippedWords(day), 1);
+        }
+    }
+
+    function test_walletGas_skipWordAndMediaAfterSilentCompletion() public {
+        _warpTo(5);
+        bytes32 id = _fill(5);
+        vm.prank(writer);
+        assertFalse(intake.complete(id, 2, bytes32(0), "", ""));
+        assertSameAtWalletGas(owner, address(cal), abi.encodeCall(SwarmventCalendar.skipWord, (5, 1)));
+        assertSameAtWalletGas(
+            owner, address(cal), abi.encodeCall(SwarmventCalendar.setDoorMedia, (5, _repeat("~", 128), ""))
+        );
+    }
+
+    function test_runtimeFitsEIP170() public view {
+        assertLt(address(cal).code.length, 24_576);
+    }
+
     // ---------------------------------------------------------------- helpers
 
     function _repeat(string memory s, uint256 n) internal pure returns (string memory out) {
@@ -3095,6 +3629,7 @@ contract SwarmHandler is Test {
     mapping(uint256 => bool) public wasOrdered;
     mapping(uint256 => bool) public mediaSet;
     mapping(uint256 => bool) public wasReopened;
+    mapping(uint256 => uint8) public skipped;
     /// @dev Every request the calendar made, newest or not.
     bytes32[] internal ids;
     uint256 public calls;
@@ -3321,12 +3856,12 @@ contract SwarmHandler is Test {
         if (imd.balanceOf(address(cal)) != held) _flag("reopening moved IMD");
     }
 
-    /// @notice The owner sets media: once per door, on a DELIVERED or a FAILED door, which it delivers.
+    /// @notice The owner sets media once on a DELIVERED or retryable door, delivering the latter.
     function setMedia(uint256 daySeed) external {
         calls++;
         uint256 day = bound(daySeed, 1, 24);
         SwarmventCalendar.Door memory d = cal.doorInfo(day);
-        bool expectOk = (d.status == 3 || d.status == 2) && !mediaSet[day];
+        bool expectOk = (d.status == 3 || retryRule(day)) && !mediaSet[day];
         uint256 held = imd.balanceOf(address(cal));
         string memory animation = (day == 6 || day == 24) ? "https://example.test/film.mp4" : "";
         vm.prank(owner);
@@ -3336,7 +3871,7 @@ contract SwarmHandler is Test {
             wasDelivered[day] = true;
             SwarmventCalendar.Door memory n = cal.doorInfo(day);
             if (n.status != 3 || cal.canRetry(day)) _flag("media did not leave the door delivered");
-            if (n.deliveredAt != (d.status == 2 ? block.timestamp : d.deliveredAt)) {
+            if (n.deliveredAt != (d.status != 3 ? block.timestamp : d.deliveredAt)) {
                 _flag("media set the wrong deliveredAt");
             }
             if (n.requestId != d.requestId || n.resultHash != d.resultHash) _flag("media changed the result record");
@@ -3344,6 +3879,30 @@ contract SwarmHandler is Test {
             if (expectOk) _flag("media refused inside the rule");
         }
         if (imd.balanceOf(address(cal)) != held) _flag("setting media moved IMD");
+    }
+
+    function skip(uint256 daySeed, uint8 slotSeed) external {
+        calls++;
+        uint256 day = bound(daySeed, 1, 24);
+        uint8 slot = uint8(bound(slotSeed, 0, 6));
+        SwarmventCalendar.Door memory d = cal.doorInfo(day);
+        uint256 remaining;
+        for (uint256 i; i < d.wordCount; ++i) {
+            if (skipped[day] & (1 << i) == 0) ++remaining;
+        }
+        uint8 bit = slot == 0 ? 0 : uint8(1 << (slot - 1));
+        bool expectOk = retryRule(day) && slot != 0 && slot <= d.wordCount && skipped[day] & bit == 0 && remaining > 1;
+        uint256 held = imd.balanceOf(address(cal));
+        vm.prank(owner);
+        try cal.skipWord(day, slot) {
+            if (!expectOk) _flag("a word was skipped outside the rule");
+            skipped[day] |= bit;
+        } catch {
+            if (expectOk) _flag("a word could not be skipped inside the rule");
+        }
+        if (cal.skippedWords(day) != skipped[day]) _flag("skippedWords differs from accepted slots");
+        if (keccak256(abi.encode(cal.doorInfo(day))) != keccak256(abi.encode(d))) _flag("skipping changed doorInfo");
+        if (imd.balanceOf(address(cal)) != held) _flag("skipping moved IMD");
     }
 
     function take(uint256 actorSeed, uint256 daySeed) external {
@@ -3418,6 +3977,18 @@ contract SwarmventCalendarInvariantTest is SwarmBase {
     function invariant_handlerExpectationsHold() public view {
         assertFalse(handler.broken(), handler.brokenWhy());
         assertEq(cal.totalSupply(), handler.ghostMints());
+    }
+
+    /// forge-config: default.invariant.runs = 64
+    /// forge-config: default.invariant.depth = 120
+    function invariant_skippedWordsOnlyNamePaidSlotsAndLeaveAWord() public view {
+        for (uint256 day = 1; day <= 24; ++day) {
+            uint256 count = _info(day).wordCount;
+            uint8 mask = cal.skippedWords(day);
+            assertEq(mask, handler.skipped(day));
+            if (count == 0) assertEq(mask, 0);
+            else assertLt(mask, (1 << count) - 1, "only paid slots can be skipped, and not all of them");
+        }
     }
 
     /// forge-config: default.invariant.runs = 64

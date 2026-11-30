@@ -7,13 +7,11 @@ Intake v2. Doors 6 and 24 request videos with posters; the other doors request i
 
 This change is the follow-up of an external audit, made before deployment:
 
-1. **The owner can reopen a delivered door** once (`reopenDoor`, `reopened`), for a result that
-   is valid but holds no artwork.
-2. **`setDoorMedia` also delivers a `FAILED` door**, still once per door.
-3. **A door is retryable as soon as the Intake has completed its newest request** without
-   delivering or failing it, and otherwise after 48 hours (`RETRY_AFTER` is now `172800`).
-4. **`doorInfo(day).requestId` names the request that delivered** the door.
-5. **`launch.json` names this contract**, `SwarmventCalendar`, with its four constructor arguments.
+1. **`setDoorMedia` also delivers an `ORDERED` door while `canRetry(day)` is true**: as soon as
+   the Intake completes its newest request without a usable callback, or 48 hours after that
+   request. It remains available on `DELIVERED` and `FAILED` doors, once per door.
+2. **The owner can skip a paid word in later orders** with `skipWord(day, slot)`, while the
+   door is retryable. At least one paid word must remain. All paid words stay in the NFTs and SVG.
 
 Nothing is deployed by this repository change. The predecessor contract `FiveWords`, its tests
 and its ABI remain in the repository untouched; they are not part of the launch.
@@ -57,9 +55,9 @@ failure was completed without failure arguments. Such a door no longer waits for
 Only the newest request counts; an earlier request's completion does not make the door
 retryable. The clock is checked first, so after 48 hours a retry does not depend on the getter.
 
-Retries work after the day and season. They use the same words and the current prompt, keep the
-original `orderedAt`, and update `requestedAt` and `requestId`. A delivered door cannot be
-retried unless the owner reopens it.
+Retries work after the day and season. They use the unskipped words in their original order and
+the current prompt, keep the original `orderedAt`, and update `requestedAt` and `requestId`. A
+delivered door cannot be retried unless the owner reopens it.
 
 IMD enters only through `elf` and `retry`; it leaves only as an Intake payment or an eligible
 elf's refund. Excluding unsolicited transfers, the balance invariant is:
@@ -69,8 +67,8 @@ calendar IMD balance = sum over never-ordered doors of (raised - reclaimed)
                      + sum over ordered doors of (THRESHOLD - first-order price)
 ```
 
-Reserves cannot be spent or withdrawn. Callbacks, prompt changes, media settings and reopening
-move no IMD. There are no fees, owner withdrawals, or refunds of an Intake payment.
+Reserves cannot be spent or withdrawn. Callbacks, prompt changes, media settings, word skipping
+and reopening move no IMD. There are no fees, owner withdrawals, or refunds of an Intake payment.
 
 ## Results, failures and retries
 
@@ -86,8 +84,9 @@ result for a door that `setDoorMedia` delivered.
 `doorInfo(day).requestId` is set to the new request by each order and retry, and to the
 **request that delivered** when a result delivers the door, as `DoorDelivered` reports it. After
 a retry that can be an earlier request than the newest one. Nothing else changes it: not a
-failure, an ignored bad URI, `setDoorMedia` or `reopenDoor`. `resultHash`, `uri` and `deliveredAt`
-describe the accepted result. Existing failure fields remain historical records.
+failure, an ignored bad URI, `setDoorMedia` or `reopenDoor`. `resultHash` and `uri` describe the
+accepted result; `deliveredAt` records the last delivery, including delivery by media. Existing
+failure fields remain historical records.
 
 The URI rule is unchanged: **1–128 bytes, each in `0x21`–`0x7e`, excluding `"` and `\`**. This
 excludes spaces, control characters, DEL and non-ASCII bytes. It bounds callback storage costs
@@ -111,6 +110,33 @@ The Intake attempts each request's callback once under a 200,000 gas allowance. 
 newest URI as failure avoids losing that attempt to a revert. If the attempt is lost anyway (out
 of gas, or a failure the Intake completed without arguments), the Intake's `completed` flag makes
 the door retryable at once; if the Intake never completes the request, the 48 hour timeout does.
+In either case the owner can also finish the door by setting its media, or skip words before
+someone pays for a retry. A fresh retry starts its own timeout and completion check.
+
+### Leaving words out of later orders
+
+A word can cause the plane to refuse a request body. The owner can omit it from later orders:
+
+```solidity
+skipWord(uint256 day, uint8 slot)             // onlyOwner
+skippedWords(uint256 day) returns (uint8)     // bit slot-1 is set for each skipped word
+```
+
+- `canRetry(day)` must be true, otherwise the call reverts `NotRetryable(day)`. This includes
+  `FAILED` doors (also reopened doors), and `ORDERED` doors whose newest request completed or
+  whose 48 hour timeout elapsed. Invalid days revert `NoSuchDoor`.
+- Slots are numbered 1–5 in payment order. An empty slot, an out-of-range slot, an already
+  skipped slot or the last unskipped word reverts `BadSlot(uint8 slot)`.
+- Each accepted call permanently sets that slot's bit and emits
+  `WordSkipped(uint256 indexed day, uint8 slot)`. It neither orders work nor moves IMD.
+- `bodyOf(day)` leaves skipped words out, joining the remaining words in payment order with
+  single spaces. A retry sends exactly that body using the current prompt. Bodies with no
+  skipped words remain byte-for-byte unchanged.
+- `doorInfo`, `tokenURI`, `svgOf`, NFT ownership and payment records keep every paid word.
+  Skipping does not change an existing request or prevent its late result from delivering the
+  door. The skipped bits persist through retries, delivery and reopening.
+- `lockPrompts()` does not lock word skipping. No metadata update is needed because the NFT
+  metadata stays unchanged.
 
 ### Reopening a delivered door
 
@@ -125,11 +151,11 @@ reopened(uint256 day) returns (bool)          // whether the door's one reopenin
 - Allowed only while the door is `DELIVERED`, only if `setDoorMedia` has not been used for it,
   and only once per door. An invalid day reverts `NoSuchDoor`; a door in any other status
   reverts `NotDelivered`; a door whose media was set, or that was reopened before, reverts the
-  existing `NotRetryable` error. No new error or event was added.
+  existing `NotRetryable` error.
 - The door becomes `FAILED` with `failureStatus = 2` and `failureReason = bytes32("reopened")`
   (ASCII, right-padded). The call emits `DoorFailed(day, door.requestId, 2, "reopened")` and a
   `BatchMetadataUpdate` over all of the door's tokens.
-- `canRetry(day)` is true at once and anyone may `retry` it with the same words, at the full
+- `canRetry(day)` is true at once and anyone may `retry` it with the unskipped words, at the full
   live price. A result of an earlier request that the Intake still owes may deliver it too.
 - The door's `uri`, `resultHash` and `deliveredAt` stay until a new result replaces them.
   Metadata shows the closed-door SVG and `failed` meanwhile, and `take` is closed.
@@ -152,19 +178,22 @@ the media links with:
 setDoorMedia(uint256 day, string image, string animation)
 ```
 
-- Only the current owner can call it, only for a `DELIVERED` or a `FAILED` door, once per door.
-  A pending owner must accept ownership first. An invalid day reverts `NoSuchDoor`; a
-  `COLLECTING` or `ORDERED` door reverts `NotDelivered`.
+- Only the current owner can call it, for a `DELIVERED` or `FAILED` door, or an `ORDERED` door
+  while `canRetry(day)` is true, once per door. A pending owner must accept ownership first.
+  An invalid day reverts `NoSuchDoor`; a `COLLECTING` door or an `ORDERED` door that is not
+  retryable reverts `NotDelivered`. An earlier request's completion does not qualify a fresh
+  retry, including a retry of a failed or reopened door.
 - `image` is the full picture URL: the print for an image door, or the poster for doors 6 and 24.
   It must pass the same URI rule as `onResult`.
 - `animation` must be empty on image doors. On doors 6 and 24 it must be a nonempty full video
   URL passing that URI rule. Bad media, the wrong animation shape, and a second setting revert
   the existing `BadUri` error. A rejected call does not consume the setting or change the door.
 - On a `DELIVERED` door every field returned by `doorInfo` remains unchanged.
-- On a `FAILED` door the call **also delivers the door**: the status becomes `DELIVERED` and
-  `deliveredAt` the block time; `uri`, `resultHash`, `requestId` and the failure fields stay as
-  they are. A later result for that door reverts `NotOutstanding`, the door can no longer be
-  retried, and `take` is open if the door's day has not ended. No `DoorDelivered` is emitted.
+- On a `FAILED` or retryable `ORDERED` door the call **also delivers the door**: the status
+  becomes `DELIVERED` and `deliveredAt` the block time; `uri`, `resultHash`, `requestId` and the
+  failure fields stay as they are. A later result for any request of that door reverts
+  `NotOutstanding`, the door can no longer be retried or reopened, and `take` is open if the
+  door's day has not ended. No `DoorDelivered` is emitted.
 - `tokenURI` uses these URLs directly, without appending filenames; they are stored separately
   from the result URI.
 - The call emits `DoorMediaSet(uint256 indexed day, string image, string animation)` and an
@@ -196,26 +225,30 @@ The Intake, IMD and action are immutable, and zero addresses or action are refus
 uses OpenZeppelin `Ownable2Step`. The owner can:
 
 - edit each of the three prompt kinds with `setPrompt` until `lockPrompts`;
-- set each delivered or failed door's media once with `setDoorMedia`;
+- set each delivered or retryable door's media once with `setDoorMedia`;
+- skip paid words from later order bodies with `skipWord` while a door is retryable;
 - reopen each delivered door once with `reopenDoor`, while its media is not set;
 - hand on ownership in two steps (`transferOwnership`, then `acceptOwnership`).
 
 Renouncing ownership makes any unused owner operations unavailable.
 
 Every existing function signature, event, error, constructor argument, the `Door` struct's field
-order, the prompts and every constant except `RETRY_AFTER` (now `172800`) remain unchanged. The
-public additions of this change are `reopenDoor(uint256)` and `reopened(uint256)`; the file also
-declares the interface `IIntakeRequests`. `bodyOf(day)` still returns the exact request bytes,
-and all default prompts are unchanged. Tests compare the expected bytes for all 24 doors at
-every word count.
+order, the prompts and every constant remain unchanged, including `RETRY_AFTER = 172800`.
+The public additions of this change are `skipWord(uint256,uint8)`, `skippedWords(uint256)`,
+`BadSlot(uint8)` and `WordSkipped(uint256 indexed day,uint8 slot)`. `bodyOf(day)` returns the
+exact request bytes with skipped words omitted; all default prompts remain unchanged. Tests
+compare the original expected bytes for all 24 doors at every word count without skips.
 
 The Intake writer is trusted for the unsigned result hash, URI and failures, and the Intake for
-its `completed` flag: a flag set without a callback only lets someone pay for another order.
+its `completed` flag: a flag set without a callback enables a paid retry and the owner's media
+and word-skipping operations.
 The owner is trusted to choose correct media URLs, which cannot be changed once set, and to
 reopen only a door whose result is unusable: reopening hides the delivered artwork until a new
 result or the owner's media delivers the door again, and costs whoever retries the live price.
-URL validation does not guarantee file availability or content. No result, failure, media
-setting or reopening authorizes a transfer of funds. The contract is not upgradeable.
+The owner is also trusted to choose which paid words to omit from later orders; those words
+remain publicly recorded. URL validation does not guarantee file availability or content. No
+result, failure, media setting, word skipping or reopening authorizes a transfer of funds. The
+contract is not upgradeable.
 
 ## Launch
 
@@ -237,7 +270,7 @@ optimizer enabled with 200 runs, and `bytecode_hash = "none"`.
 
 ```sh
 forge build
-FOUNDRY_FUZZ_SEED=0xf932941837101b4bd7d729ec28e270099f1652f59fbcc7c08a84b5f26e1fb53c forge test
+FOUNDRY_FUZZ_SEED=0xf9b2bf1a0c4eb00032e30a7b00e1fe5dfc529427001893b6f0625e381889e52a forge test
 ```
 
 `test/SwarmventCalendar.t.sol` covers payments, refunds, retries, callback authentication,
@@ -248,20 +281,21 @@ mock (`SwarmIntake`) takes Intake v2's layout: `requests(bytes32)` returns exact
 `failureSelectorOf`, and `completed` is set before the one callback attempt. The tests of this
 change cover:
 
-- `reopenDoor` refused for a non-owner, for a door that is not `DELIVERED`, after
-  `setDoorMedia` and a second time; the reopened door's state, events and unchanged balances; a
-  retry with the same words whose result delivers the door again with the new `uri` and
-  `requestId`;
-- `setDoorMedia` on a `FAILED` door (delivery, `deliveredAt`, metadata, a later result reverting
-  `NotOutstanding`) and its refusal on `COLLECTING` and `ORDERED` doors;
-- `canRetry` false before 48 hours while the Intake has not completed the newest request, true
-  at 48 hours, and true at once after a result callback that ran out of gas or a failure
-  completed with empty arguments;
-- `doorInfo(day).requestId` naming the delivering request after a retry.
+- `setDoorMedia` delivering an `ORDERED` door after a failure with empty arguments, a result
+  callback out of gas, or exactly 48 hours without completion; state, events, metadata,
+  unchanged balances, one-time setting and rejection of every late result, retry and reopening;
+- media refused on `COLLECTING` doors and before the newest request qualifies, including
+  immediately after retries of failed and reopened doors; unchanged URI and animation rules;
+- `skipWord` permissions, retry eligibility, invalid and empty slots, repeated skips and the
+  last word; the event and bitmask, unchanged paid words, metadata and balances, exact filtered
+  bodies sent on retry, prompt locking, silent completions, timeout and reopening;
+- fuzzing across door kinds, word counts and skip order, and a runtime-size check below 24,576
+  bytes.
 
 Callback gas tests explicitly cool calendar storage and call through the mock Intake's 200,000
 gas cap. They assert usage below that cap with a 128-byte URI for newest and earlier results in
 both ordered and failed states, on a reopened door, invalid-URI failure and no-op paths,
-rejected results, and failure callbacks. The invariant handler also reopens doors, sets media,
+rejected results, and failure callbacks, including results after skipping words and after media
+delivers an ordered door. The invariant handler also reopens doors, sets media, skips words,
 completes requests without an answer and checks `canRetry` against its own copy of the rule. The
 predecessor contract's existing tests also remain part of the full suite.

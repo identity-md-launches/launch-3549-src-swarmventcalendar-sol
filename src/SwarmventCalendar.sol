@@ -40,9 +40,10 @@ interface IIntakeRequests {
 ///                        + sum over ordered doors of (THRESHOLD - price of the first order)
 ///
 /// The second term is the reserve each ordered door keeps; nothing can spend it. There is no
-/// withdrawal. The owner can edit the prompts (until `lockPrompts`), set a delivered or failed
-/// door's media once (which delivers a failed door), reopen a delivered door once so that it can be
-/// retried, and hand on ownership in two steps. None of these moves IMD.
+/// withdrawal. The owner can edit the prompts (until `lockPrompts`), set a delivered or retryable
+/// door's media once (which delivers a retryable door), skip paid words in later orders while a
+/// door is retryable, reopen a delivered door once, and hand on ownership in two steps. None of
+/// these moves IMD.
 contract SwarmventCalendar is ERC721, IERC4906, ReentrancyGuard, Ownable2Step {
     using SafeERC20 for IERC20;
     using Strings for uint256;
@@ -63,7 +64,7 @@ contract SwarmventCalendar is ERC721, IERC4906, ReentrancyGuard, Ownable2Step {
         uint40 orderedAt;
         /// When the outstanding request was made: the first order or the latest retry.
         uint40 requestedAt;
-        /// When the door was last delivered: by a result, or by setDoorMedia on a failed door. A
+        /// When the door was last delivered: by a result, or by setDoorMedia on a retryable door. A
         /// reopened door keeps it until it is delivered again.
         uint40 deliveredAt;
         /// IMD paid in by elves, 0 to THRESHOLD. Refunds do not lower it.
@@ -96,6 +97,7 @@ contract SwarmventCalendar is ERC721, IERC4906, ReentrancyGuard, Ownable2Step {
     error DoorFull(uint256 day);
     error AlreadyElfed(uint256 day, address wallet);
     error BadWord();
+    error BadSlot(uint8 slot);
     error BadAmount(uint256 amount, uint256 missing);
     error PaymentShort(uint256 expected, uint256 received);
     error BadPrice(uint256 price);
@@ -124,6 +126,7 @@ contract SwarmventCalendar is ERC721, IERC4906, ReentrancyGuard, Ownable2Step {
     event DoorDelivered(uint256 indexed day, bytes32 indexed requestId, bytes32 resultHash, string uri);
     event DoorFailed(uint256 indexed day, bytes32 indexed requestId, uint8 status, bytes32 reason);
     event DoorMediaSet(uint256 indexed day, string image, string animation);
+    event WordSkipped(uint256 indexed day, uint8 slot);
     event Taken(uint256 indexed day, address indexed wallet, uint256 tokenId);
     event Reclaimed(uint256 indexed day, address indexed wallet, uint256 amount);
     event PromptSet(uint8 indexed kind);
@@ -220,14 +223,17 @@ contract SwarmventCalendar is ERC721, IERC4906, ReentrancyGuard, Ownable2Step {
     /// @dev Free tokens are minted after the elves, on the same day, so the door's tokens remain
     /// contiguous. Remember the last one to notify every holder when media is set later.
     mapping(uint256 day => uint256) private _lastFreeToken;
+    /// @notice Paid words omitted from later order bodies: bit slot-1 is set for a skipped slot.
+    /// The words remain in doorInfo, tokenURI and the SVG; at least one paid word is kept in orders.
+    mapping(uint256 day => uint8) public skippedWords;
 
     /// @dev Calls no other contract: the Intake and the token are first used by `elf`.
     /// @param intake_ The Intake (version 2).
     /// @param imd_ The IMD token.
     /// @param action_ The action id, `bytes32("job.open@job-1")`.
-    /// @param owner_ The owner, who may edit unlocked prompts, set each delivered or failed door's
-    /// media once and reopen each delivered door once. Ownable emits OwnershipTransferred(0, owner_)
-    /// and reverts on a zero owner.
+    /// @param owner_ The owner, who may edit unlocked prompts, set each delivered or retryable
+    /// door's media once, skip words while retryable and reopen each delivered door once. Ownable
+    /// emits OwnershipTransferred(0, owner_) and reverts on a zero owner.
     constructor(address intake_, address imd_, bytes32 action_, address owner_)
         ERC721("Swarmvent Calendar", "SWARMVENT")
         Ownable(owner_)
@@ -291,7 +297,7 @@ contract SwarmventCalendar is ERC721, IERC4906, ReentrancyGuard, Ownable2Step {
         }
     }
 
-    /// @notice Orders a door again, with the same words and the current prompt, when `canRetry` is
+    /// @notice Orders a door again, with its unskipped words and the current prompt, when `canRetry` is
     /// true: its order failed or the owner reopened it, the Intake has completed its newest request
     /// without delivering or failing the door, or RETRY_AFTER has passed since that request. Also
     /// after the door's day. Anyone may; the sender pays the full live price in IMD. The first valid
@@ -371,7 +377,7 @@ contract SwarmventCalendar is ERC721, IERC4906, ReentrancyGuard, Ownable2Step {
 
     /// @notice A door's result, from the Intake only. Any known request may deliver an ORDERED or
     /// FAILED door; the first valid result wins, and further results revert NotOutstanding (also
-    /// after setDoorMedia delivered a failed door). The door's requestId becomes the request that
+    /// after setDoorMedia delivered a retryable door). The door's requestId becomes the request that
     /// delivered, which after a retry may be an earlier one than the newest.
     /// An invalid URI fails the newest ORDERED request with status 2 and reason "bad result uri",
     /// allowing an immediate retry. An invalid URI from an earlier request or for a FAILED door
@@ -426,19 +432,21 @@ contract SwarmventCalendar is ERC721, IERC4906, ReentrancyGuard, Ownable2Step {
 
     // ---- owner ----
 
-    /// @notice Sets full media URLs once for a DELIVERED or FAILED door, even after `lockPrompts` or
-    /// its day. `image` is the print (image doors) or poster (doors 6 and 24). `animation` must be
-    /// empty on image doors and a valid video URI on doors 6 and 24. Each nonempty URI follows
-    /// onResult's rule. BadUri also rejects a second setting. A COLLECTING or ORDERED door reverts
-    /// NotDelivered. On a DELIVERED door doorInfo does not change. On a FAILED door this also
-    /// delivers it: the status becomes DELIVERED and deliveredAt the block time, while uri,
-    /// resultHash, requestId and the failure fields stay; a later result for the door then reverts
+    /// @notice Sets full media URLs once for a DELIVERED or FAILED door, or an ORDERED door while
+    /// `canRetry(day)` is true: its newest request completed or RETRY_AFTER has elapsed. Available
+    /// even after `lockPrompts` or its day. `image` is the print (image doors) or poster (doors 6
+    /// and 24). `animation` must be empty on image doors and a valid video URI on doors 6 and 24.
+    /// Each nonempty URI follows
+    /// onResult's rule. BadUri also rejects a second setting. A COLLECTING door or an ORDERED door
+    /// that is not retryable reverts NotDelivered. On a DELIVERED door doorInfo does not change.
+    /// On a retryable door this also delivers it: the status becomes DELIVERED and deliveredAt the
+    /// block time, while uri, resultHash, requestId and the failure fields stay; a later result for the door then reverts
     /// NotOutstanding and it can no longer be retried or reopened. Every token of this door gets a
     /// metadata update. No IMD moves.
     function setDoorMedia(uint256 day, string calldata image, string calldata animation) external onlyOwner {
         Door storage door = _door(day);
         uint8 status = door.status;
-        if (status != STATUS_DELIVERED && status != STATUS_FAILED) revert NotDelivered(day);
+        if (status != STATUS_DELIVERED && !canRetry(day)) revert NotDelivered(day);
         if (bytes(_doorImage[day]).length != 0) revert BadUri();
         _checkUri(image);
         if (_kindOf(day) == KIND_IMAGE) {
@@ -448,7 +456,7 @@ contract SwarmventCalendar is ERC721, IERC4906, ReentrancyGuard, Ownable2Step {
         }
         _doorImage[day] = image;
         _doorAnimation[day] = animation;
-        if (status == STATUS_FAILED) {
+        if (status != STATUS_DELIVERED) {
             door.status = STATUS_DELIVERED;
             door.deliveredAt = uint40(block.timestamp);
         }
@@ -456,10 +464,26 @@ contract SwarmventCalendar is ERC721, IERC4906, ReentrancyGuard, Ownable2Step {
         _doorMetadataUpdate(day, door);
     }
 
+    /// @notice Omits one paid word from later order bodies, only while `canRetry(day)` is true.
+    /// Owner only, even after `lockPrompts`. Slot 1 to 5 must hold an unskipped word, and at least
+    /// one paid word must remain, otherwise BadSlot is raised. Words remain in every other view,
+    /// including tokenURI and the SVG. Emits WordSkipped; no IMD moves.
+    function skipWord(uint256 day, uint8 slot) external onlyOwner {
+        if (!canRetry(day)) revert NotRetryable(day);
+        Door storage door = _doors[day];
+        if (slot == 0 || slot > door.wordCount) revert BadSlot(slot);
+        uint8 bit = uint8(1 << (slot - 1));
+        uint8 skipped = skippedWords[day];
+        uint8 next = skipped | bit;
+        if (skipped & bit != 0 || next == uint8((1 << door.wordCount) - 1)) revert BadSlot(slot);
+        skippedWords[day] = next;
+        emit WordSkipped(day, slot);
+    }
+
     /// @notice Makes a DELIVERED door retryable, once per door: for a result that is valid but holds
     /// no artwork. Owner only, and only while setDoorMedia has not been used for the door. The door
     /// becomes FAILED with failureStatus 2 and failureReason "reopened", so `canRetry` is true at
-    /// once and anyone may `retry` it with the same words; a late result of an earlier request may
+    /// once and anyone may `retry` it with its unskipped words; a late result of an earlier request may
     /// deliver it too. Its uri, resultHash and deliveredAt stay until a new result replaces them,
     /// and `take` is closed while it is not DELIVERED. No IMD moves.
     /// @dev Reverts NotDelivered for a door in any other status, and NotRetryable for a door whose
@@ -537,11 +561,19 @@ contract SwarmventCalendar is ERC721, IERC4906, ReentrancyGuard, Ownable2Step {
     }
 
     /// @notice The exact body this door is ordered with now: its prompt with the door number and the
-    /// words paid so far.
+    /// words paid so far except skipped slots, in payment order with single spaces. Every other
+    /// view keeps all paid words.
     function bodyOf(uint256 day) public view returns (bytes memory) {
         Door storage door = _door(day);
         Prompt storage p = _prompts[_kindOf(day)];
-        return bytes(string.concat(p.head, day.toString(), p.middle, _phrase(door), p.tail));
+        uint8 skipped = skippedWords[day];
+        string memory phrase;
+        for (uint256 i; i < door.wordCount; ++i) {
+            if (skipped & (1 << i) == 0) {
+                phrase = bytes(phrase).length == 0 ? door.words[i] : string.concat(phrase, " ", door.words[i]);
+            }
+        }
+        return bytes(string.concat(p.head, day.toString(), p.middle, phrase, p.tail));
     }
 
     /// @notice The door (1 to 24) and slot of a token: slot 1 to 5 is the word's position, 0 a free NFT.
